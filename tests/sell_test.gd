@@ -137,6 +137,8 @@ func _ready() -> void:
 	game._unhandled_input(esc)
 	_check("ESC closes panel", not game.sell_open and game.state == "shop")
 
+	await _test_return_count()
+
 	print("RESULT %s" % ("OK" if fails == 0 else "FAIL (%d)" % fails))
 	get_tree().quit()
 
@@ -167,3 +169,55 @@ func _all_count(id: String) -> int:
 		if not bool(p.get("seed", false)) and String(p["id"]) == id:
 			n += 1
 	return n - int(game.sell_board_skip.get(id, 0))
+
+
+# 把手牌第 0 張擺上機台再收回手牌（走正式的擺放／退點流程），成功回傳 true
+func _place_and_return() -> bool:
+	var id := String(game.hand[0]["id"])
+	var fp: Vector2i = game.board.foot(id, 0)
+	for cy in range(0, 41 - fp.y + 1):
+		for cx in range(0, 28 - fp.x + 1):
+			if not game.board.can_place(id, cx, cy, fp.x, fp.y, -1, 0):
+				continue
+			var idx: int = game.board.place(id, cx, cy, 0)
+			if idx < 0:
+				continue
+			game._mark_placed(0, idx)
+			return game.return_to_hand(idx)
+	return false
+
+
+# --- 8. 擺下再收回手牌兩次：每張牌只算一次，送走清單沒有多出的牌 ---
+func _test_return_count() -> void:
+	game.start_run("nail")
+	await get_tree().process_frame
+	var before: Dictionary = game._deck_counts()
+	var id := String(game.hand[0]["id"])
+	var moved: bool = _place_and_return() and _place_and_return()
+	var after: Dictionary = game._deck_counts()
+	print("  return %s x2: deck=%d %s -> %s" % [id, game._deck_size(), str(before), str(after)])
+	_check("RETURN_MOVED", moved)
+	_check("RETURN_TOTAL deck=%d" % game._deck_size(), game._deck_size() == 8)
+	_check("RETURN_COUNTS", after == before)
+	# 擺著不收回：機台上的那張照樣算一次
+	var fp: Vector2i = game.board.foot("sparrow", 0)
+	game.hand[0] = {"id": "sparrow", "placed": false, "part": -1, "rot": 0, "spent": 0}
+	var n0: int = game._deck_size()
+	var on := -1
+	for cx in range(0, 28 - fp.x + 1):
+		if on < 0 and game.board.can_place("sparrow", cx, 4, fp.x, fp.y, -1, 0):
+			on = game.board.place("sparrow", cx, 4, 0)
+	game._mark_placed(0, on)
+	_check("RETURN_ON_BOARD deck=%d" % game._deck_size(), on >= 0 and game._deck_size() == n0)
+	# 送走清單：重開一局收回兩次後進補給站，剛好送 8 次就空
+	game.start_run("nail")
+	await get_tree().process_frame
+	_place_and_return()
+	_place_and_return()
+	game._recycle_hand()
+	game.coin_total = 99999
+	game._open_shop()
+	var sold := 0
+	while sold < 40 and not game._sell_ids().is_empty() and game._sell_card(String(game._sell_ids()[0])):
+		sold += 1
+	_check("RETURN_SELL_LIST sold=%d" % sold, sold == 8 and game.sell_board_skip.is_empty())

@@ -76,6 +76,7 @@ func _ready() -> void:
 
 	_test_seeding()
 	_test_effects()
+	_test_fan_wet()
 	await _test_fence_contact()
 	_test_break()
 	_test_seal()
@@ -292,6 +293,46 @@ func _test_effects() -> void:
 	bm._hazard_hit(b9, board.parts[fi2], fd, fi2)
 	_check("no_relay", int(b9.get_meta("hits")) == hits0)
 	_kill(b9)
+
+
+# 逆風扇＋濕透：吹起期間以風扇的重力為準（掛上、到期都不改），結束時依當下是否濕透恢復
+func _test_fan_wet() -> void:
+	_goto(1)
+	_clean_board()
+	var wet_g: float = G.BALL_GRAVITY * 1.12
+	var fan_g: float = G.BALL_GRAVITY * (1.0 - float(DB.def("fan")["fan_lift"]))
+	var np: Dictionary = board.parts[_hz("fan", 16, 22)]
+	# 風扇先結束、濕透還在
+	var b := _ball(board.raw_center_of(np))
+	bm.STATES.add(b, "wet")
+	bm._apply_fields(b, board.fields())
+	var up: float = b.gravity_scale
+	bm._fan_step(b, 0.65)
+	var after: float = b.gravity_scale
+	bm.STATES.tick(b, 6.1)
+	_check("fan_wet_restore", is_equal_approx(up, fan_g) and is_equal_approx(after, wet_g)
+		and is_equal_approx(b.gravity_scale, G.BALL_GRAVITY), "吹起=%.3f 結束=%.3f 到期=%.3f" % [up, after, b.gravity_scale])
+	_kill(b)
+	# 吹起期間濕透到期：重力不變，風扇結束才回到正常值
+	var b2 := _ball(board.raw_center_of(np))
+	bm.STATES.add(b2, "wet", 0.2)
+	bm._apply_fields(b2, board.fields())
+	bm._fan_step(b2, 0.3)
+	bm.STATES.tick(b2, 0.3)
+	var mid: float = b2.gravity_scale
+	bm._fan_step(b2, 0.35)
+	_check("fan_wet_expire_mid", not bm.STATES.has(b2, "wet") and is_equal_approx(mid, fan_g)
+		and is_equal_approx(b2.gravity_scale, G.BALL_GRAVITY), "吹起=%.3f 結束=%.3f" % [mid, b2.gravity_scale])
+	_kill(b2)
+	# 吹起期間才沾濕：重力不變，風扇結束變成濕透的重力
+	var b3 := _ball(board.raw_center_of(np))
+	bm._apply_fields(b3, board.fields())
+	bm.STATES.add(b3, "wet")
+	var mid3: float = b3.gravity_scale
+	bm._fan_step(b3, 0.65)
+	_check("fan_wet_add_mid", is_equal_approx(mid3, fan_g) and is_equal_approx(b3.gravity_scale, wet_g),
+		"吹起=%.3f 結束=%.3f" % [mid3, b3.gravity_scale])
+	_kill(b3)
 
 
 # 真的碰撞：離開再碰才算下一次、貼著（含抖動）只電一次、分裂的小豬也會被電、手套每次都擋聲勢

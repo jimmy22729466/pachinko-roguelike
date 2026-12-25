@@ -4,8 +4,8 @@ context: |
   所有 OpenSpec 文件用繁體中文撰寫；OpenSpec 結構關鍵字（## Purpose、## Requirements、
   ### Requirement:、#### Scenario:、SHALL／MUST、WHEN／THEN／AND、ADDED／MODIFIED／REMOVED）保留英文。
   每個變更最後都要以 v4.NN 版本號出貨：README.md 新增 `## v4.NN` 章節、影響平衡時跑 sim5 三個流派並回報分數，
-  web build 匯出到 docs/ 另開 commit（見 CLAUDE.md）。
-  防爆上限（每球 70 次碰撞、每投 96 次、分裂 ≤2 層、≤6 顆球、10 秒壽命）除非變更明確要調整，否則必須保留。
+  web build 匯出到 docs/ 另開 commit（見 AGENTS.md）。
+  防爆上限（每球 70 次碰撞、每投 96 次、分裂 ≤2 層、≤6 顆球、連鎖深度 ≤3、洞口吐回次數 reentry、救援推 ≤2 次、45 秒保險壽命）除非變更明確要調整，否則必須保留。
 
 # Project context (optional)
 # Add only constraints that should guide OpenSpec artifacts and workflows.

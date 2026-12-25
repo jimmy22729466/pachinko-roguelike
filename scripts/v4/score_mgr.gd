@@ -30,7 +30,7 @@ var hits_total := 0
 var events: Array = []
 # 抗爭道具（v4.65）：game._sync_relics() 寫入；沒有道具時等於原本的公式
 var region_pts := {}              # 區域 → 夥伴被撞時本身聲勢 +N（飼料桶、遮陽棚、撈網）
-var mult_cap := BALL_MULT_CAP     # v4.67 倍率上限（園長的旋轉椅放寬）
+var mult_cap := BALL_MULT_CAP     # v4.67 倍率上限（道具可用 mult_cap 放寬，目前沒有道具提供）
 var combo_hit := 0                # 撞到夥伴時接力再 +N（全園廣播台）
 var pts_mul := 1.0                # v4.67 夥伴聲勢倍率（金飼料盆）
 var flat_pts := 0.0               # v4.67 夥伴被撞時一律 +N（小籠子、傷疤徽章；game 每隻小豬重算）

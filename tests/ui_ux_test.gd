@@ -17,7 +17,12 @@ extends Node
 #   zap_*                電擊柵欄放電：每次觸電都重播且不疊、手套是擋下版、拆掉就斷弧、飄字不蓋小豬不疊行、時間到收掉、不動全域亂數
 #   block_tag_area       原因小牌在每個落點都留在盤面範圍內，不碰頂部介面、軌道、托盤，也不在指尖底下
 #   codex_relic_fit      圖鑑道具卡的說明全部排得進卡片，卡片不壓到分頁按鈕
+#   codex_v3_*           名冊夥伴頁：欄數照 CDX_P_COLS、1 與 3 欄說明都不切字、捲動上下限、滾輪／拖曳／卷軸、輕點與拖曳分得開、可視區外不命中
+#   sum_*                每種動物的效果摘要跟程式行為一致；tip_height：39 隻說明視窗都放得進畫面
+#   shop_card_desc       補給站夥伴卡只寫第一段（不含「連動：」），39 隻都放得進卡片
+#   codex_v3_newline     說明裡的 "\n連動：…" 會換段，名冊卡與說明視窗都把它算進高度
 #   sell_loot_warn       賣魔王專屬道具的第一次點擊要加註「買不回來」，一般道具不加，第一次點都不會賣掉
+#   desc_*               說明摘要、手牌短字、盤面小標的倍率種類與數值跟實際生效的欄位相同；設施寫對觸發次數
 #   shelf_drag_quiet     拖著手牌經過道具架不跳道具說明
 
 const G = preload("res://scripts/v4/geom.gd")
@@ -55,6 +60,14 @@ func _ready() -> void:
 	_check("codex_relic_fit", _codex_relic_fit())
 	_check("sell_loot_warn", _sell_loot_warn())
 	_shot_bar_checks()
+	_desc_checks()
+	_codex_scroll_checks()
+	_check("shop_card_desc", _shop_card_desc())
+	_summary_checks()
+	for c in [3, 1]:
+		game.cdx_cols = c
+		game.cdx_layout = {}
+		_check("codex_v3_newline_%dcol" % c, _codex_newline())
 	get_tree().quit()
 
 
@@ -528,5 +541,399 @@ func _shot_bar_checks() -> void:
 	b.free()
 
 
+# 說明文字跟資料一致：有 relay_mul 的寫 ×接力，沒有的維持 mult_step；設施依 every_hit 寫觸發次數
+func _desc_checks() -> void:
+	var pea: Dictionary = DB.def("peacock")
+	var sar: Dictionary = DB.def("sardine")
+	var ps: String = game._effect_summary(pea)
+	var ss: String = game._effect_summary(sar)
+	print("  peacock: %s | %s | %s" % [ps, game._hand_label(pea), game._badge_label(pea)])
+	print("  sardine: %s | %s" % [ss, game._hand_label(sar)])
+	_check("desc_peacock", ps.contains("×接力 1.25") and not ps.contains("聲勢 ×"))
+	_check("desc_sardine", ss.contains("經過：×接力 1.12") and not ss.contains("聲勢 ×"))
+	_check("desc_hand_label", game._hand_label(pea) == "接力×1.25" and game._hand_label(sar) == "過接力×1.12"
+		and game._hand_label(DB.def("sparrow")) == "+10" and game._hand_label(DB.def("kangaroo")) == "接+24")
+	_check("desc_badge_label", game._badge_label(pea) == "×接力 1.25")
+	# 沒有 relay_mul 的 mult／boost 維持 mult_step
+	var old := pea.duplicate()
+	old.erase("relay_mul")
+	old["mult_step"] = 1.3
+	var ok: bool = (game._effect_summary(old).contains("聲勢 ×1.30") and game._hand_label(old) == "×1.30"
+		and game._badge_label(old) == "聲勢 ×1.30")
+	old["eff"] = "boost"
+	_check("desc_mult_step", ok and game._effect_summary(old).contains("經過：聲勢 ×1.30") and game._hand_label(old) == "過×1.30")
+	# 園方設施
+	var fence: String = game._effect_summary(DB.def("fence"))
+	print("  fence: ", fence)
+	_check("desc_fence", fence.contains("每次撞到都觸發") and not fence.contains("每隻小豬一次"))
+	var plain := true
+	for id in ["pad", "camera", "glue", "fan"]:
+		var hs: String = game._effect_summary(DB.def(id))
+		plain = plain and hs.contains("每隻小豬一次") and not hs.contains("每次撞到都觸發")
+	_check("desc_hazard_once", plain)
+	# 蝸牛（減速帶 × 黏液）、翠鳥（海區不接住）、水獺（每隻小豬對每隻水獺一次）
+	var snail: String = game._effect_summary(DB.def("snail"))
+	var king: String = game._effect_summary(DB.def("kingfisher"))
+	var ott: String = game._effect_summary(DB.def("otter"))
+	print("  snail: %s\n  kingfisher: %s\n  otter: %s" % [snail, king, ott])
+	_check("desc_snail", snail.contains("×0.38"))
+	_check("desc_kingfisher", king.contains("直接往上射 850") and not king.contains("接住"))
+	_check("desc_otter", ott.contains("每隻小豬對每隻水獺一次") and not ott.contains("每次被撞"))
+
+
 func _shocks() -> Array:
 	return game.floaters.filter(func(q): return q.has("shock"))
+
+
+# 送真的滑鼠事件進視窗（走 _unhandled_input）
+func _mouse(pos: Vector2, button: int = 0, down: bool = true) -> void:
+	var ev: InputEventMouse
+	if button == 0:
+		ev = InputEventMouseMotion.new()
+	else:
+		ev = InputEventMouseButton.new()
+		ev.button_index = button
+		ev.pressed = down
+	ev.position = game.get_canvas_transform() * pos   # 鏡頭可能還在歸位
+	ev.global_position = ev.position
+	get_viewport().push_input(ev, true)
+
+
+func _wheel(pos: Vector2, button: int, n: int) -> void:
+	for i in n:
+		_mouse(pos, button)
+		_mouse(pos, button, false)
+
+
+func _press_key(code: Key) -> void:
+	var ev := InputEventKey.new()
+	ev.keycode = code
+	ev.pressed = true
+	get_viewport().push_input(ev, true)
+
+
+# 某張夥伴卡：說明一字不漏、每行不超寬、最後一行的字底在卡片內、名稱與分類放得下、不跟前面的卡重疊
+func _codex_card_ok(i: int, ids: Array) -> bool:
+	var font: Font = game._get_ui_font()
+	var n := ids.size()
+	var r: Rect2 = game._codex_rect(i, n)
+	var d: Dictionary = DB.def(String(ids[i]))
+	var lines: PackedStringArray = game._codex_part_layout()["lines"][i]
+	var st: Dictionary = game._codex_style()
+	var fs := int(st["fs"])
+	var w: float = r.size.x - (st["desc"] as Vector2).x - game.CDX_P_PAD
+	var ok: bool = "".join(lines).replace(" ", "") == String(d["desc"]).replace("\n", "").replace(" ", "")
+	for ln in lines:
+		ok = ok and font.get_string_size(ln, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x <= w
+	var last: float = (st["desc"] as Vector2).y + float(fs) + 1.0 + float(lines.size() - 1) * float(st["line"])
+	ok = ok and last + font.get_descent(fs) <= r.size.y - 2.0
+	var sub := "%s・%s" % [DB.region_label(String(ids[i])), String(d.get("cat", "夥伴"))]
+	if game.cdx_cols == 1:   # 名稱、分類、派遣點排在同一行
+		var ss: int = game.CDX_P_WIDE_SUB
+		var used: float = 100.0 + font.get_string_size(String(d["name"]), HORIZONTAL_ALIGNMENT_LEFT, -1, game.CDX_P_WIDE_NAME).x \
+			+ font.get_string_size(sub, HORIZONTAL_ALIGNMENT_LEFT, -1, ss).x
+		ok = ok and used + 12.0 <= r.size.x - 16.0 - font.get_string_size("派遣 %d 點" % DB.dp(String(ids[i])), HORIZONTAL_ALIGNMENT_LEFT, -1, ss).x
+	else:
+		ok = ok and 74.0 + font.get_string_size(String(d["name"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 25).x <= r.size.x - 4.0
+		ok = ok and font.get_string_size(sub, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x <= w
+	ok = ok and r.position.x >= 0.0 and r.end.x <= game.CDX_VIEW.end.x
+	for j in range(maxi(0, i - game.cdx_cols), i):
+		ok = ok and not r.intersects(game._codex_rect(j, n))
+	if not ok:
+		print("  %s %s lines=%d" % [ids[i], r, lines.size()])
+	return ok
+
+
+func _codex_scroll_checks() -> void:
+	const L := MOUSE_BUTTON_LEFT
+	var view: Rect2 = game.CDX_VIEW
+	game.state = "select"
+	_press_key(KEY_C)
+	_check("codex_v3_open", game.state == "codex" and game.codex_tab == 0 and game.cdx_scroll == 0.0)
+	var ids: Array = game._codex_part_ids()
+	var n := ids.size()
+	var mx: float = game._codex_scroll_max()
+	# 預設欄數與 1、3 欄都檢查：欄數正確、每一張的說明都沒被切
+	_check("codex_v3_cols", game.cdx_cols == game.CDX_P_COLS)
+	for c in [1, 3]:
+		game.cdx_cols = c
+		game.cdx_layout = {}
+		var cols := {}
+		var fit: bool = int(game._codex_style()["fs"]) == (16 if c == 1 else 20)
+		var hs: Array = []
+		for i in n:
+			cols[game._codex_rect(i, n).position.x] = true
+			hs.append(game._codex_rect(i, n).size.y)
+			fit = _codex_card_ok(i, ids) and fit
+		print("  cards=%d cols=%d height %.0f~%.0f scroll_max=%.0f" % [n, cols.size(), hs.min(), hs.max(), game._codex_scroll_max()])
+		_check("codex_v3_fit_%dcol" % c, fit and cols.size() == c)
+	game.cdx_cols = game.CDX_P_COLS
+	game.cdx_layout = {}
+
+	# 滾輪：頂端不能再往上、往下捲、到底停住
+	var mid := view.get_center()
+	_wheel(mid, MOUSE_BUTTON_WHEEL_UP, 3)
+	var ok: bool = game.cdx_scroll == 0.0 and game._codex_rect(0, n).position.y >= view.position.y
+	_wheel(mid, MOUSE_BUTTON_WHEEL_DOWN, 1)
+	ok = ok and game.cdx_scroll == game.CDX_WHEEL
+	_wheel(mid, MOUSE_BUTTON_WHEEL_DOWN, 200)
+	var end_gap: float = view.end.y - game._codex_rect(n - 1, n).end.y
+	_check("codex_v3_wheel", ok and mx > 0.0 and game.cdx_scroll == mx and end_gap >= 6.0 and end_gap <= 40.0)
+
+	# 可視區外（標題、分頁列、返回、卷軸）在任何捲動位置都不命中卡片
+	ok = true
+	for k in 41:
+		game._codex_scroll_to(mx * float(k) / 40.0)
+		for x in range(4, 720, 12):
+			for y in [40, 98, 126, 172, 186, 1314, 1330, 1350, 1374, 1406]:
+				ok = ok and game._codex_at(Vector2(x, y)) == -1
+		for p in [game.CDX_BACK.get_center(), game.CDX_TAB_PARTS.get_center(), Vector2(360, 120), game.CDX_BAR.get_center()]:
+			_mouse(p)
+			ok = ok and game.hover_codex == -1
+	_check("codex_v3_clip_hit", ok)
+
+	# 拖曳內容：跟著手指、不亮卡片；放開在返回鈕／分頁上也不觸發；拖過頭會停在頭尾
+	game._codex_scroll_to(500.0)
+	_mouse(Vector2(120, 900), L)
+	_mouse(Vector2(124, 895))
+	ok = game.cdx_scroll == 500.0   # 門檻內不動
+	_mouse(Vector2(120, 700))
+	ok = ok and game.cdx_scroll == 700.0 and game.hover_codex == -1
+	_mouse(Vector2(120, 700), L, false)
+	ok = ok and game.hover_codex == -1 and game.cdx_grab == ""
+	_mouse(Vector2(120, 900))
+	ok = ok and game.cdx_scroll == 700.0   # 放開後移動不再捲
+	for tgt in [game.CDX_BACK.get_center(), game.CDX_TAB_BALLS.get_center(), game.CDX_TAB_RELICS.get_center()]:
+		_mouse(Vector2(300, 600), L)
+		_mouse(tgt)
+		_mouse(tgt, L, false)
+		ok = ok and game.state == "codex" and game.codex_tab == 0 and game.hover_codex == -1 and game.cdx_scroll == 0.0
+	_mouse(Vector2(300, 1300), L)
+	_mouse(Vector2(300, -9000))
+	ok = ok and game.cdx_scroll == mx
+	_mouse(Vector2(300, -9000), L, false)
+	_check("codex_v3_drag", ok)
+
+	# 輕點（含手指微抖）：放開後顯示那張卡；沒有中間 motion 的快速滑動也算拖曳
+	game._codex_scroll_to(300.0)
+	var tap := Vector2(120, 700)
+	_mouse(tap, L)
+	_mouse(tap + Vector2(3, 4), L, false)
+	ok = game.hover_codex >= 0 and game.hover_codex == game._codex_at(tap) and game.cdx_scroll == 300.0
+	_mouse(tap, L)
+	_mouse(tap - Vector2(0, 80), L, false)
+	_check("codex_v3_tap", ok and game.hover_codex == -1 and game.cdx_scroll == 380.0)
+
+	# 卷軸：抓滑塊拖到底／頂，按軌道跳過去
+	game._codex_scroll_to(0.0)
+	_mouse(game._codex_thumb().get_center(), L)
+	ok = game.cdx_scroll == 0.0 and game.hover_btn == "cdx_bar"
+	_mouse(Vector2(200, 5000))
+	ok = ok and game.cdx_scroll == mx and game.hover_codex == -1 and is_equal_approx(game._codex_thumb().end.y, game.CDX_BAR.end.y)
+	_mouse(Vector2(200, -5000))
+	ok = ok and game.cdx_scroll == 0.0
+	_mouse(Vector2(200, 700), L, false)
+	ok = ok and game.hover_codex == -1 and game.hover_btn == ""
+	game._codex_scroll_to(0.0)
+	_mouse(game.CDX_BAR.get_center(), L)
+	ok = ok and absf(game.cdx_scroll - mx * 0.5) <= 2.0
+	_mouse(game.CDX_BAR.get_center(), L, false)
+	_check("codex_v3_bar", ok and game.cdx_grab == "")
+
+	# 切分頁保留位置；滾輪在其他分頁沒作用；重開名冊回到頂端
+	var keep: float = game.cdx_scroll
+	_mouse(game.CDX_TAB_RELICS.get_center(), L)
+	_mouse(game.CDX_TAB_RELICS.get_center(), L, false)
+	_wheel(mid, MOUSE_BUTTON_WHEEL_DOWN, 2)
+	ok = game.codex_tab == 2 and keep > 0.0
+	_mouse(game.CDX_TAB_PARTS.get_center(), L)
+	_mouse(game.CDX_TAB_PARTS.get_center(), L, false)
+	ok = ok and game.codex_tab == 0 and game.cdx_scroll == keep
+	_mouse(game.CDX_BACK.get_center(), L)
+	_mouse(game.CDX_BACK.get_center(), L, false)
+	ok = ok and game.state == "select"
+	_click(game.CDX_OPEN.get_center())
+	_check("codex_v3_reopen", ok and game.state == "codex" and game.codex_back == "select" and game.cdx_scroll == 0.0)
+
+	# 拖到一半按 Esc 離開，放開不會影響原畫面
+	_mouse(Vector2(300, 900), L)
+	_mouse(Vector2(300, 700))
+	_press_key(KEY_ESCAPE)
+	_mouse(Vector2(300, 700), L, false)
+	_check("codex_v3_esc_mid_drag", game.state == "select" and game.cdx_grab == "")
+
+
+# 測試用說明：長說明＋換段的「連動：」（DB.def 的 desc 暫時換掉，測完還原）
+func _codex_newline() -> bool:
+	var font: Font = game._get_ui_font()
+	var ids: Array = game._codex_part_ids()
+	var n := ids.size()
+	var i := ids.find("lion")
+	var d: Dictionary = DB.def("lion")
+	var old := String(d["desc"])
+	var link := "連動：場上每隻小豬接力 +2，援軍越多吼越響。"
+	game.codex_tab = 0
+	# 固定的長說明當基準，比同列其他卡都長；不受 part_db 改文案影響
+	var base := "測試用的長說明：撞一次 +15 聲勢，每次吼叫讓場上每一隻小豬都接力 +2。".repeat(6)
+	d["desc"] = base
+	game.cdx_layout = {}
+	var h0: float = game._codex_rect(i, n).size.y
+	var t0: Dictionary = game._tip_layout(font, d, 372.0)
+	var n0: int = game._codex_part_layout()["lines"][i].size()
+	d["desc"] = base + "\n" + link
+	game.cdx_layout = {}
+	var lines: PackedStringArray = game._codex_part_layout()["lines"][i]
+	var add: int = lines.size() - n0
+	var t1: Dictionary = game._tip_layout(font, d, 372.0)
+	var tip_add: int = game._tidy_lines(font, link, 342.0, 17).size()
+	print("  newline card +%d lines h %.0f->%.0f  tip +%d lines h %.0f->%.0f" % [add, h0,
+		game._codex_rect(i, n).size.y, int(t1["desc"]) - int(t0["desc"]), t0["h"], t1["h"]])
+	var ok: bool = add >= 1 and "".join(lines.slice(n0)) == link and _codex_card_ok(i, ids) \
+		and is_equal_approx(game._codex_rect(i, n).size.y - h0, float(add) * float(game._codex_style()["line"])) \
+		and int(t1["desc"]) == int(t0["desc"]) + tip_add and is_equal_approx(float(t1["h"]) - float(t0["h"]), 22.0 * tip_add)
+	d["desc"] = old
+	game.cdx_layout = {}
+	return ok
+
+
+# 行距＝字級＋5，第一行基線在說明區上緣＋字級＋4（_wrap_ci）；最後一行的字底要在下框線以內
+func _shop_card_desc() -> bool:
+	var font: Font = game._get_ui_font()
+	var fs: int = game.SHOP_DESC_FS
+	var ok := true
+	var linked := 0
+	var most := 0
+	for id in DB.card_ids():
+		var d: Dictionary = DB.def(String(id))
+		var full := String(d["desc"])
+		var txt: String = game._desc_main(d)
+		linked += int(full.contains("\n連動："))
+		ok = ok and txt != "" and full.begins_with(txt) and not txt.contains("連動：") and not txt.contains("\n")
+		var n: int = game._count_lines(font, txt, game.SHOP_DESC.size.x, fs)
+		most = maxi(most, n)
+		var room := int((game.SHOP_CARD_H - 4.0 - font.get_descent(fs) - game.SHOP_DESC.position.y - float(fs) - 4.0) / float(fs + 5)) + 1
+		if n > room:
+			print("  shop card %s lines=%d over=%d" % [id, n, n - room])
+			ok = false
+	print("  shop cards linked=%d max_lines=%d" % [linked, most])
+	return ok
+
+
+# 效果摘要：id → 一定要有的字、不能再出現的舊說法
+const SUM_WANT := {
+	"mole": [["傳送到另一隻", "臨時洞口優先"], []],
+	"penguin": [["轉成滑行方向（太慢會加速）", "每點接力 +5 聲勢"], ["速度不變"]],
+	"owl": [["聲勢 ×1.8", "效果再發動一次"], []],
+	"clam": [["第 2 次進站才收下（之前會吐回）"], []],
+	"whale": [["第 3 次進站才收下（之前會吐回）：聲勢 ×2.5", "狀態：濕透"], []],
+	"eel": [["第 2 次進站才收下（之前會吐回）：聲勢 ×1.5・接力 +6", "狀態：帶電"], []],
+	"turtle": [["本關每被撞約 +5 聲勢（最多約 +19）"], ["×3"]],
+	"lion": [["其他實體動物", "有小豬進站或這一投結束時回原位"], ["全盤"]],
+	"croc": [["斜坡加速 ×1.35、往上偏 15°"], ["時針"]],
+	"hummingbird": [["旋轉甩出"], ["彈回"]],
+	"woodpecker": [["啄鐵樁或設施 1 點", "再發動一次"], []],
+	"kingfisher": [["空：俯衝 900、接力再 +2", "狀態：濕透"], []],
+	"starfish": [["進站：生出一隻援軍"], ["分身", "吐回"]],
+	"hedgehog": [["撞碎鐵樁或設施 +30"], []],
+	"frog": [["被撞再 +15 聲勢"], []],
+	"hermit": [["+20 聲勢（沒設施 +10）"], []],
+	"duck": [["空往上／陸左右／海往下", "丟出接力 +2"], ["朝面向"]],
+	"snail": [["狀態：黏液"], []],
+	"crab": [["橫丟向最近的終點站動物或河馬"], ["往左右丟"]],
+	"monkey": [["丟向最近的陸地夥伴"], ["朝面向"]],
+}
+
+
+func _summary_checks() -> void:
+	for id in SUM_WANT:
+		var txt: String = game._effect_summary(DB.def(id))
+		var ok := true
+		for q in SUM_WANT[id][0]:
+			ok = ok and txt.contains(q)
+		for q in SUM_WANT[id][1]:
+			ok = ok and not txt.contains(q)
+		if not ok:
+			print("  %s: %s" % [id, txt])
+		_check("sum_" + String(id), ok)
+	# 數值讀資料、不認 id：改欄位就跟著變
+	var ok2: bool = game._effect_summary({"eff": "pocket", "pocket_mult": 3.0, "reentry": 4}).contains("第 5 次進站才收下（之前會吐回）：聲勢 ×3.0") \
+		and game._effect_summary({"eff": "grow", "pts": 10, "grow_step": 3.0}).contains("約 +7 聲勢（最多約 +48）") \
+		and game._effect_summary({"eff": "croc", "ramp_deg": 20.0}).contains("往上偏 20°") \
+		and game._effect_summary({"eff": "catch", "aim": "nearest", "aim_region": "sea"}).contains("最近的海洋夥伴")
+	_check("sum_data_driven", ok2)
+	# 手牌短字與盤面小標：接住型寫法一致，不再用「分」
+	ok2 = game._hand_label(DB.def("croc")) == "接+43" and game._hand_label(DB.def("duck")) == "接+29"
+	for id in DB.card_ids():
+		var bl: String = game._badge_label(DB.def(String(id)))
+		ok2 = ok2 and not bl.contains("分") and (bl == "接住再丟") == (String(DB.def(String(id))["eff"]) in ["catch", "croc", "carry"])
+	_check("sum_real_pts", _real_pts())
+	_check("sum_labels", ok2 and game._badge_label(DB.def("whale")) == "+260 聲勢")
+	# 說明視窗高度：39 隻都放得進畫面（上下各留 8）
+	var font: Font = game._get_ui_font()
+	var top := 0.0
+	var who := ""
+	for id in DB.card_ids():
+		var h: float = game._tip_layout(font, DB.def(String(id)), 372.0)["h"]
+		if h > top:
+			top = h
+			who = String(id)
+	print("  tallest tip %s %.0f" % [who, top])
+	_check("tip_height", top > 0.0 and top <= G.VIEW_H - 16.0)
+	# 烏龜加長的浮字：真的加長兩次，依序顯示 1/2、2/2
+	game.board.reset()
+	var ti: int = game.board.place("turtle", 10, 24, 0)
+	var tp: Dictionary = game.board.parts[ti]
+	var said: Array = []
+	for k in 2:
+		game.board.grow_bar(ti, 1)
+		game.floaters.clear()
+		game.on_turtle_grow(null, game.board.center_of(tp), roundi(float(int(DB.def("turtle")["w"])) * float(tp["len_mul"])))
+		said.append(String(game.floaters[0]["text"]))
+	print("  turtle grow: ", said)
+	_check("turtle_grow_float", said == ["吃鐵變長 1/2", "吃鐵變長 2/2"] and not game.board.grow_bar(ti, 1))
+	game.board.reset()
+
+
+# 顯示的 +N＝實際拿到的聲勢：會碰撞的動物放上盤面用 score.hit 量；終點站點數不乘
+func _real_pts() -> bool:
+	game.relics = []
+	game._sync_relics()
+	game.score.flat_pts = 0.0
+	var ok := true
+	var n := 0
+	for id in DB.card_ids():
+		var d: Dictionary = DB.def(String(id))
+		var txt: String = "・" + game._effect_summary(d) + "・"
+		if String(d["shape"]) == "zone":
+			ok = ok and txt.contains("・+%d 聲勢・" % int(d["pts"])) and game._hand_label(d) == "+%d" % int(d["pts"])
+			continue
+		if int(d["layer"]) != DB.L_MID:
+			continue
+		game.board.reset()
+		var p: Dictionary = {}
+		var rows: Vector2i = DB.region_rows_of(DB.region_of(String(id)))
+		for cy in range(rows.x, rows.y + 1):
+			var pi: int = game.board.place(String(id), 10, cy, 0)
+			if pi >= 0:
+				p = game.board.parts[pi]
+				break
+		if p.is_empty():
+			print("  %s not placed" % id)
+			ok = false
+			continue
+		var real := int(game.score.hit(p, d))
+		var lb: String = game._hand_label(d)
+		n += 1
+		if not txt.contains("・+%d 聲勢・" % real) or (lb.begins_with("+") and lb != "+%d" % real) \
+				or (lb.begins_with("接+") and lb != "接+%d" % real):
+			print("  %s real=%d hand=%s sum=%s" % [id, real, lb, txt])
+			ok = false
+	# 成長上限：滿級那一撞比沒成長的多多少
+	var td: Dictionary = DB.def("turtle")
+	var a := int(game.score.hit({"id": "turtle", "boost": 1.0}, td))
+	var b := int(game.score.hit({"id": "turtle", "boost": 1.0, "grow_add": float(td["pts"]) * 2.0}, td))
+	ok = ok and game._effect_summary(td).contains("（最多約 +%d）" % (b - a))
+	print("  real pts checked on %d solid animals" % n)
+	game.score.begin_shot()
+	game.board.reset()
+	return ok and n > 0

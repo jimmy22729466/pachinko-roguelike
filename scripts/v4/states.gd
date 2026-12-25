@@ -11,12 +11,12 @@ extends RefCounted
 #
 # 設計原則：
 #   1. 狀態只是「計時器＋副作用」，不放任何分數邏輯；分數一律走 score_mgr 既有公式。
-#   2. 副作用一定要能還原（tick 到期就恢復重力／質量），否則物理測試會漂。
+#   2. 重力與質量只在 apply_physics() 依目前狀態重算；狀態一有變動（掛上、移除、到期、分身繼承）就呼叫它，
+#      不要在別處直接寫，否則會漏掉還原。
 #   3. 畫在 BallVisual 上（見 ball_mgr 的 BallVisual._draw → STATES.draw）。
 # =====================================================================
 
 const G = preload("res://scripts/v4/geom.gd")
-const BASE_GRAV := 1.10    # 跟 ball_mgr.G.BALL_GRAVITY 同值
 const BASE_MASS := 0.70    # 跟 ball_mgr.BALL_MASS 同值
 
 const KIND := ["slime", "wet", "fishy", "volt", "heavy"]
@@ -29,6 +29,7 @@ const COLOR := {
 }
 const LIFE := {"slime": 6.0, "wet": 6.0, "fishy": 6.0, "volt": 5.0, "heavy": 5.0}
 const WET_GRAV := 1.12
+const SLIME_SLOW := 0.62   # 黏液減速：穿過蝸牛（ball_mgr 的 decel）與沾上黏液的當下各乘一次
 const HEAVY_MASS := 1.35
 const HEAVY_LOOK := 1.5
 
@@ -45,15 +46,19 @@ static func add(b: Node, kind: String, t: float = -1.0) -> bool:
 	var d := _dict(b)
 	var life := t if t > 0.0 else float(LIFE.get(kind, 5.0))
 	d[kind] = maxf(float(d.get(kind, 0.0)), life)
-	# 副作用：掛上的當下生效一次
-	match kind:
-		"slime":
-			b.linear_velocity *= 0.62
-		"wet":
-			b.gravity_scale = BASE_GRAV * WET_GRAV
-		"heavy":
-			b.mass = BASE_MASS * HEAVY_MASS
+	# 一次性副作用只在掛上的當下生效；持續性的（重力、質量）交給 apply_physics
+	if kind == "slime":
+		b.linear_velocity *= SLIME_SLOW
+	apply_physics(b)
 	return true
+
+
+# 依目前狀態重算重力與質量（可以重複呼叫，不會疊加）
+# 逆風扇吹起的期間（meta fan_left）以風扇的重力為準，等 ball_mgr._fan_step 結束時再呼叫這裡恢復
+static func apply_physics(b: RigidBody2D) -> void:
+	b.mass = BASE_MASS * (HEAVY_MASS if has(b, "heavy") else 1.0)
+	if not b.has_meta("fan_left"):
+		b.gravity_scale = G.BALL_GRAVITY * (WET_GRAV if has(b, "wet") else 1.0)
 
 
 static func has(b: Node, kind: String) -> bool:
@@ -65,7 +70,8 @@ static func has(b: Node, kind: String) -> bool:
 static func clear(b: Node, kind: String) -> void:
 	if b == null or not is_instance_valid(b) or not b.has_meta("st"):
 		return
-	(b.get_meta("st") as Dictionary).erase(kind)
+	if (b.get_meta("st") as Dictionary).erase(kind):
+		apply_physics(b)
 
 
 # 只把時間補回滿（帶電撞鐵樁秒碎但「不耗電」用這個）
@@ -91,18 +97,18 @@ static func tick(b: Node, delta: float) -> void:
 	var d: Dictionary = b.get_meta("st")
 	if d.is_empty():
 		return
+	var expired := false
 	for k in KIND:
 		if not d.has(k):
 			continue
 		var left := float(d[k]) - delta
 		if left <= 0.0:
 			d.erase(k)
-			if k == "wet":
-				b.gravity_scale = BASE_GRAV
-			elif k == "heavy":
-				b.mass = BASE_MASS
+			expired = true
 		else:
 			d[k] = left
+	if expired:
+		apply_physics(b)
 
 
 # 外觀半徑倍率（超重時畫得比較大；碰撞半徑不動，避免物理漂移）

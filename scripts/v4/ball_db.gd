@@ -84,7 +84,7 @@ const TYPES := {
 	"mult": {
 		"pig_name": "大聲公小豬", "name": "倍率珠", "tag": "倍", "color": Color("#fff0a0"),
 		"r": 24.0, "gain_mul": 0.7, "eff": "mult", "hit_mult": 1.06,
-		"desc": "每次撞擊讓小豬倍率 ×1.06（上限 ×2.2），但撞擊聲勢只有 70%——靠量滾倍率。",
+		"desc": "每次撞擊讓小豬倍率 ×1.06，但撞擊聲勢只有 70%——靠量滾倍率。",
 	},
 	"coin": {
 		"pig_name": "口袋小豬", "name": "金幣珠", "tag": "幣", "color": Color("#ffcf3a"),

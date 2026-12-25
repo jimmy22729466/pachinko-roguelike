@@ -27,7 +27,7 @@ func _ready() -> void:
 	game.intro_t = 0.0
 	game.message_t = 0.0
 	game.auto_build()
-	game.relic_pulse("feed_bucket", "+2")
+	game.relic_pulse("feed_bucket", "約 +5")
 	game.relic_fx["feed_bucket"]["t"] = 0.15
 	game.relic_fx["feed_bucket"]["at"] = -9.0
 	game.relic_pulse("whistle", "接力 3")
@@ -106,7 +106,7 @@ func _ready() -> void:
 		await get_tree().physics_frame
 		if game.state == "flying" and game.cam_zoom > 1.25:
 			break
-	game.relic_pulse("feed_bucket", "+2")
+	game.relic_pulse("feed_bucket", "約 +5")
 	await _frames(2)
 	await _save("v4_65_flight")
 	get_tree().quit()

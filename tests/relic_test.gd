@@ -79,6 +79,7 @@ func _ready() -> void:
 	_test_v467()
 	_test_shop_stats()
 	await _test_boss_relics()
+	_test_cage_return()
 
 	print("RESULT %s (%d checks)" % ["OK (0 fail)" if fails == 0 else "FAIL (%d fail)" % fails, total])
 	get_tree().quit()
@@ -929,9 +930,11 @@ func _test_v467() -> void:
 	_check("card_sell_half", game._sell_price() == fee0 / 2, "%d→%d" % [fee0, game._sell_price()])
 	_set_relics([])
 
-	# --- 園長的旋轉椅：起始倍率 +0.3、倍率上限 2.2 → 2.6；金飼料盆：夥伴 ×1.5（鐵樁不吃）
+	# --- 園長的旋轉椅：起始倍率 +0.3、不動倍率上限；金飼料盆：夥伴 ×1.5（鐵樁不吃）
 	_set_relics(["swivel_chair", "golden_trough"])
-	_check("chair_cap", is_equal_approx(game.score.mult_cap, 2.6) and is_equal_approx(game.relic_mod("mult_start"), 0.3))
+	game._begin_ball()
+	_check("chair_cap", is_equal_approx(game.score.mult_cap, SC.BALL_MULT_CAP) and is_equal_approx(game.relic_mod("mult_start"), 0.3)
+		and is_equal_approx(game.score.ball_mult, 1.3), "cap=%.2f mult=%.3f" % [game.score.mult_cap, game.score.ball_mult])
 	_check("trough_pts", _gain("hedgehog") == roundf(4.0 * 1.5 * hs) and _gain("stone", true) == roundf(float(DB.def("stone")["pts"]) * hs))
 	_set_relics([])
 	_check("chair_off", is_equal_approx(game.score.mult_cap, SC.BALL_MULT_CAP))
@@ -1008,6 +1011,22 @@ func _test_v467() -> void:
 	_set_relics([])
 
 
+# ---------------------------------------------------------------- 倍率上限：離上限遠時照乘，會超過時停在 99（旋轉椅不放寬）
+func _test_mult_cap() -> void:
+	_set_relics(["swivel_chair", "relay_baton"])
+	var b := _ball(Vector2(300, 400))
+	var got: Array = []
+	for from in [50.0, 98.0]:
+		game.relic_shot.clear()
+		game.score.combo = 12
+		game.score.ball_mult = from
+		game._relic_hit_event(b)
+		got.append(game.score.ball_mult)
+	_check("mult_cap_holds", is_equal_approx(got[0], 65.0) and is_equal_approx(got[1], 99.0), str(got))
+	_kill(b)
+	_set_relics([])
+
+
 # ================================================================ 魔王專屬道具
 func _test_boss_relics() -> void:
 	var hs := SC.HIT_SCALE
@@ -1045,8 +1064,9 @@ func _test_boss_relics() -> void:
 	_check("overtime_order_free", is_equal_approx(o1, game.score.ball_mult) and is_equal_approx(o1, 1.6 * 1.15), "%.3f %.3f" % [o1, game.score.ball_mult])
 	_set_relics(["overtime_sheet", "last_ticket", "paper_crown", "swivel_chair"])
 	game._begin_ball()
-	_check("mult_cap_holds", game.score.ball_mult <= 2.6 + 0.001, "%.2f" % game.score.ball_mult)
+	_check("mult_stack4", is_equal_approx(game.score.ball_mult, (1.0 + 0.2 + 0.3 + 0.15 * 4.0) * 1.15), "%.3f" % game.score.ball_mult)
 	_set_relics([])
+	_test_mult_cap()
 
 	# --- 園區平面圖：最高格左右兩格同倍率；跟許願池硬幣一起時先擴散再加最高格，先後無關
 	_goto(4)
@@ -1159,3 +1179,35 @@ func _test_boss_relics() -> void:
 	_check("defaults_clean", game.score.combo_hit == 0 and is_equal_approx(game.score.pts_mul, 1.0)
 		and is_equal_approx(game.score.mult_cap, SC.BALL_MULT_CAP)
 		and _gain("hedgehog") == roundf(4.0 * hs))
+
+
+# 把手牌第 0 張擺上機台再收回手牌（走正式的擺放／退點流程），成功回傳 true
+func _place_and_return() -> bool:
+	var id := String(game.hand[0]["id"])
+	var fp: Vector2i = game.board.foot(id, 0)
+	for cy in range(0, 41 - fp.y + 1):
+		for cx in range(0, 28 - fp.x + 1):
+			if not game.board.can_place(id, cx, cy, fp.x, fp.y, -1, 0):
+				continue
+			var idx: int = game.board.place(id, cx, cy, 0)
+			if idx < 0:
+				continue
+			game._mark_placed(0, idx)
+			return game.return_to_hand(idx)
+	return false
+
+
+# ================================================================ 小籠子：收回手牌的夥伴不能重複算進牌組張數
+func _test_cage_return() -> void:
+	game.start_run("nail")   # 8 張，剛好在門檻上
+	_set_relics(["small_cage"])
+	var moved: bool = _place_and_return() and _place_and_return()
+	_check("cage_return_size", moved and game._deck_size() == 8, "deck=%d" % game._deck_size())
+	_check("cage_return_flat", is_equal_approx(game._relic_flat_pts(), 2.0), "flat=%.0f" % game._relic_flat_pts())
+	# 下一隻小豬開始時（正式流程重算 flat_pts）仍然有加成
+	game._recycle_hand()
+	game.ball_index = 1
+	game._begin_ball()
+	_check("cage_return_next_ball", is_equal_approx(game.score.flat_pts, 2.0),
+		"deck=%d flat=%.0f" % [game._deck_size(), game.score.flat_pts])
+	_set_relics([])

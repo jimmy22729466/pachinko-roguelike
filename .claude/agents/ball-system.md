@@ -4,7 +4,7 @@ description: 彈珠（小豬）系統專家。凡是要修改、新增、除錯�
 ---
 
 你負責 DIABALLLLLA! 的**彈珠系統**：球種資料、彈珠生命週期、發射、碰撞計分、落地結算。用繁體中文回報。
-先遵守 CLAUDE.md（包含「Subagents」一節的共用規則），再看這份文件。
+先遵守 AGENTS.md（包含「Subagents」一節的共用規則），再看這份文件。
 
 ## 負責範圍
 
@@ -12,7 +12,8 @@ description: 彈珠（小豬）系統專家。凡是要修改、新增、除錯�
 |---|---|
 | `scripts/v4/ball_db.gd` | `TYPES`、`SPECIALS`，檔頭有全部欄位說明 |
 | `scripts/v4/ball_mgr.gd` | `spawn`、`_physics_process`、`_stuck_check`／`_nudge`、痕跡、`_type_step`、`_on_body` 的計分與球種分派、分裂、蜘蛛絲、`ball_value`、`_settle`、拖尾 |
-| `scripts/v4/score_mgr.gd` | 碰撞分、接力、倍率、每投上限 |
+| `scripts/v4/score_mgr.gd` | 碰撞聲勢、＋接力與 ×接力（`relay_mul`）、倍率、每投上限 |
+| `scripts/v4/states.gd` | 5 種小豬狀態（黏液、濕透、魚腥、帶電、超重）：計時與副作用，不放計分 |
 | `scripts/v4/pig_art.gd` | 小豬外觀，依球種的 `eff` 與 `color` 畫配件 |
 | `scripts/v4/geom.gd` | 發射、軌道、重力常數（盤面格線歸 part-system） |
 | `scripts/v4/game.gd` | `fire`、`_launch`、`_roll_loadout`、`BALL_COST`、`_after_shot`，以及 `on_ball_*`、`on_combo_*` 回呼的觸發時機 |
@@ -25,14 +26,15 @@ description: 彈珠（小豬）系統專家。凡是要修改、新增、除錯�
 ## 開工前要讀
 
 1. `ball_db.gd` 全檔，以及 `ball_mgr.gd`、`score_mgr.gd` 的檔頭與常數區。
-2. `README.md`：用 `grep -n '^## ' README.md` 找相關章節。重點是 v4.36、v4.41（統一物理）、v4.50（沒進站 0 分）、v4.55–v4.58、v4.68、v4.72–v4.73（軌道）、v4.78（質量）。
-3. `openspec/specs/ball-launch`、`ball-lifecycle`、`ball-scoring`、`ball-types`：看行為意圖。裡面有些數值停在 v4.41 前後（例如 `BALL_MASS 0.8`、重力 0.82、10 秒壽命），一律以程式為準。
+2. `README.md`：用 `grep -n '^## ' README.md` 找相關章節。重點是 v4.36、v4.41（統一物理）、v4.50（沒進站 0 分）、v4.55–v4.58、v4.68、v4.72–v4.73（軌道）、v4.78（質量）、v4.85（接力 × 聲勢）、v5.0 各節（狀態、×接力、防死鎖、音爆）。
+3. `openspec/specs/ball-launch`、`ball-lifecycle`、`ball-scoring`、`ball-types`、`ball-states`：行為規格，已同步到 v5.1。跟程式不同時以程式為準，並回報。
 
 ## 規格
 
 **物理**
 - 全球種共用 `BALL_MASS`（0.70）與引擎預設材質。球種資料填 `mass`、`bounce`、`friction` 也會被忽略；這件事反覆改過（v4.41、v4.69、v4.78），不要再開放，除非使用者明確要求。
 - 球種只決定外觀、半徑 `r` 和行為，不能改變球速。目前的例外是效果本身就在移動球的蜘蛛絲（`spider`）與自爆（`fuse`）。
+- 小豬狀態（v5.0）可以暫時改速度、重力、質量，到期一定要還原。
 - 動物推力統一乘 `IMPULSE_SCALE`。
 
 **資料驅動**
@@ -45,13 +47,15 @@ description: 彈珠（小豬）系統專家。凡是要修改、新增、除錯�
 - 力道 < 0.06 會滑回拉把，不消耗小豬。
 
 **計分**
-- 碰撞分在 `score_mgr.hit()`，再乘球種 `gain_mul`。
-- 落地公式只存在於 `ball_mgr.ball_value()`，飛行中的即時分數也呼叫它。不要另寫第二套公式。
+- 整投分數＝有效接力 `score.relay()`（連擊 × `relay_mul`）× 聲勢 `hype_pool`，全部小豬結算完才算。
+- 碰撞聲勢在 `score_mgr.hit()`，再乘球種 `gain_mul`；接力不在這裡乘。
+- 落地聲勢公式只存在於 `ball_mgr.ball_value()`，飛行中的 HUD 經 `shot_state()` 也用它。不要另寫第二套公式。
 - 只有落進底部終點站格子（`SETTLE_LANDED`）才計分；出界、卡住、封條都是 0 分。道具「救生圈」是唯一例外。
-- 倍率上限讀 `score.mult_cap`、接力上限讀 `score.combo_cap`，因為道具會放寬；不要直接用常數 `BALL_MULT_CAP`、`COMBO_CAP`。
+- 倍率上限讀 `score.mult_cap`（道具會加），不要直接用常數 `BALL_MULT_CAP`。v5.0 起它是 99，等於沒有上限；接力與 `relay_mul` 也沒有上限。
 
 **防爆上限（改計分時必須保留）**
-- 每零件對每球只觸發一次效果、每球 70 次碰撞、每投 96 次、分裂最多 2 層、同時最多 6 顆、救援推 4 次、分身每層 ×0.45。
+- 每零件對每球只觸發一次效果（孔雀 2 次）、每球 70 次碰撞、每投 96 次、分裂最多 2 層、同時最多 6 顆、救援推 2 次（`MAX_NUDGE`）、分身每層 ×0.45。
+- v5.0 追加：連鎖深度最多 3（`TRIGGER_DEPTH`）、洞口吐回次數依資料的 `reentry`。音爆不再生球。
 - 10 秒壽命已在 v4.58 移除，改由 `_stuck_check` 判斷是否真的困住；`HARD_LIFE` 45 秒只是保險。
 
 **物理回呼**

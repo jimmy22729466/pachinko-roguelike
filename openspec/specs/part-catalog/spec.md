@@ -1,35 +1,47 @@
 # part-catalog Specification
 
 ## Purpose
-描述零件（動物）資料表：欄位結構、海陸空放置區域、三層本體語意、分類、外觀資料、29 隻動物與場地石頭的數值，以及三套起始牌庫（流派）。
-資料在 `scripts/v4/part_db.gd`（`PARTS`、`SCHOOLS`、`def()`）。
-零件形狀與碰撞體見 `part-geometry`，盤面佔格見 `part-board`，牌庫循環見 `part-deck`，
-零件被撞或穿過時的效果見 `ball-lifecycle`（「每零件每球只觸發一次的零件效果」「上下層場效果」「分裂」「傳送門」），
-洞口結算見 `ball-scoring`。
+描述零件（動物）資料表與每隻動物的效果：欄位結構、海陸空放置區域、三層本體語意、分類、派遣點、外觀資料、39 種動物卡與場地石頭的數值、
+三套起始牌庫，以及依 `eff` 分派的動詞、狀態與標籤、跨物種交互。
+資料在 `scripts/v4/part_db.gd`（`PARTS`、`REGIONS`、`SCHOOLS`、`def()`），效果在 `scripts/v4/ball_mgr.gd`
+（`_part_effect`、`_apply_fields`、`_catch_late`、`_echo`、`_tag_effects`、`_settle` 等）。
+零件形狀與碰撞體見 `part-geometry`，盤面佔格、群居、獅吼換位見 `part-board`，牌庫與派遣點預算見 `part-deck`，園方設施見 `part-hazard`。
+球的通用規則見 `ball-lifecycle`，計分公式見 `ball-scoring`，小豬狀態（黏液、濕透、魚腥、帶電、超重）的時間與副作用見 `ball-states`，抗爭道具見 `relic-system`。
+
+本規格的速度：資料裡的推力類數值（`kick`、`throw`、`leap`、`dive`、`launch`）實際套用時乘 `IMPULSE_SCALE = 1.25 × 1.45 = 1.8125`，
+其他固定速度乘 `BALL_SPEED = 1.45`；內文的「px/s」都是乘完的值。
+「聲勢 +N」若沒有另外說明，是直接加進這隻小豬的 `raw`；碰撞的基本點數 `pts` 則照碰撞分公式（×2.4）計算。「接力 +N」加在整投共用的 `combo`。
+距離寫「N 設計格」時等於 `N × 2 × 20.33 px`，以零件形狀中心量起；甩膠與大象水砲例外，從動物的佔格框邊緣量到對方的形狀中心。
 
 ## Requirements
 
 ### Requirement: 資料驅動的零件表
 每種零件（動物）SHALL 是 `PARTS` 裡的一筆資料，新增動物 MUST 只需要加一筆資料（必要時再加進某個 `SCHOOLS[i].deck`），
-不得在 `board.gd`、`ball_mgr.gd` 或繪圖程式裡為個別零件 id 寫特例；行為一律由 `shape`、`eff` 與數值欄位決定，
-外觀由 `look` 決定，放置區域由 `region` 決定。
-
-必填欄位：`name tag cat region layer w h shape r bounce pts combo eff p rarity cost color look desc`。
-依形狀或效果可選：`bar_r`（rect／rotor 桿厚）、`poly`（poly 輪廓）、`arc`（arc 參數）、`kick`（kick 推力）、
-`spin`、`swing_amp`、`swing_speed`、`blades`（rotor）、`mult_step`（mult／boost）、`pocket_mult`（zone）、`leap`（leap 拋起速度）、
-`wild`（場地物件，不是卡片）。
+不得在 `board.gd`、`part_geom.gd` 或繪圖程式裡為個別零件 id 寫特例；基本行為由 `shape`、`eff` 與數值欄位決定，
+外觀由 `look`／`sprite` 決定，放置區域由 `region`／`regions` 決定。
+跨物種交互（見各效果條文）目前在 `ball_mgr.gd` 直接比對動物 id。
 
 #### Scenario: 新增一種得分釘
 - **WHEN** 在 `PARTS` 加一筆 `shape = "circle"`、`layer = 1`、`eff = "score"`、`region = "land"` 的資料
 - **THEN** 它會出現在商店、圖鑑與懸浮說明，碰撞體、外框、計分與陸區放置限制都自動生效，不需改其他檔案
 
+### Requirement: 零件資料欄位
+每筆動物資料 MUST 有下列欄位：`name tag cat region layer w h shape r bounce pts combo eff rarity cost dp color look desc lore`。
+依形狀或效果可選：`regions`（多區域）、`bar_r`（rect／rotor 桿厚）、`poly`、`arc`、`blades`、`spin`、`p`、
+`sprite`（貼圖）、`tags`（`shell` 硬殼、`slide` 滑道）、`gives`（碰到或進站時給小豬的狀態，字串或陣列）、`relay_mul`（×接力）、
+`herd_*`（地盤）、`pocket_mult reentry spit`（終點站）、`wild`（場地物件，不是卡片），以及各動詞自己的參數。
+
+#### Scenario: 讀取可選欄位
+- **WHEN** 動物資料沒有 `gives` 或 `tags`
+- **THEN** 視為沒有該能力，觸發時不給狀態、也不參與標籤交互
+
 ### Requirement: 查詢一律透過 `DB.def()`
 所有模組 SHALL 以 `DB.def(id)` 取得零件資料，MUST NOT 直接讀 `PARTS[id]`。
 `def()` 回傳的副本已把 `w`、`h` 乘上網格密度 `G.GS`（目前 2，至少 1），結果快取在 `_scaled`；
-未知 id 退回 `stone`。資料表裡的 `w`、`h` 是「設計格」，懸浮說明顯示的尺寸也是設計格（`w/h ÷ GS`）。
+未知 id 退回 `stone`。資料表裡的 `w`、`h` 是「設計格」；懸浮說明顯示的尺寸是 0° 實際佔格框換算成的設計格。
 
-#### Scenario: 長條板的實際格數
-- **WHEN** 以 `GS = 2` 呼叫 `DB.def("turtle")`（烏龜，3×1 長條）
+#### Scenario: 烏龜的實際格數
+- **WHEN** 以 `GS = 2` 呼叫 `DB.def("turtle")`（3×1 長條）
 - **THEN** 回傳 `w = 6`、`h = 2`，而懸浮說明顯示「3×1格」
 
 #### Scenario: 查詢未知零件
@@ -41,12 +53,11 @@
 
 | 值 | 常數 | 本體名稱 | 語意 |
 |---|---|---|---|
-| 0 | `L_BOTTOM` | 穿過 | 不碰撞；`field` 為穿過觸發的效果帶（雁群、蝸牛、沙丁魚群），`zone` 為結算洞口 |
+| 0 | `L_BOTTOM` | 穿過 | 不碰撞；`field` 為穿過觸發的效果帶（雁群、蝸牛、沙丁魚群、企鵝），`zone` 為終點站 |
 | 1 | `L_MID` | 實體 | **唯一**有物理碰撞體、會計碰撞分的層 |
-| 2 | `L_TOP` | 光環 | 不碰撞；吸力場（老鷹），或強化與它重疊的實體動物（貓頭鷹） |
+| 2 | `L_TOP` | 光環 | 不碰撞；抓住進圈的小豬（老鷹），或強化與它重疊的實體動物（貓頭鷹） |
 
 本體名稱 `LAYER_NAME = ["穿過", "實體", "光環"]` 用在懸浮說明；佔格依 layer 互斥、不同 layer 可疊放（見 `part-board`）。
-手牌色條、放置特效與預覽改用區域顏色（`region_color`），不再有層顏色。
 
 #### Scenario: 下層零件不擋球
 - **WHEN** 球經過一群雁群
@@ -55,137 +66,608 @@
 ### Requirement: 分類
 `cat` SHALL 是給懸浮說明與圖鑑看的分類字串，MUST 以 `part_db.gd` 的 `CAT_*` 常數填寫：
 `CAT_FIXED` 固定碰撞件、`CAT_BUMPER` 主動彈射件、`CAT_MACHINE` 機械裝置、`CAT_SCORE` 得分裝置、
-`CAT_SPECIAL` 特殊裝置、`CAT_AUX` 輔助裝置、`CAT_POCKET` 洞口裝置、`CAT_FIELD` 經過效果。分類只用於顯示，不影響行為。
+`CAT_SPECIAL` 特殊裝置、`CAT_AUX` 輔助裝置、`CAT_POCKET` 洞口裝置、`CAT_FIELD` 經過效果、
+`CAT_RELAY` 接力動物、`CAT_HAZARD` 園方設施。分類只用於顯示，不影響行為。
 
 #### Scenario: 懸浮說明的分類小標
 - **WHEN** 游標停在蜂鳥上
 - **THEN** 說明視窗右上角顯示「機械裝置」
 
 ### Requirement: 稀有度與價格欄位
-`rarity` SHALL 是 `common`／`rare`／`epic`／`legend` 之一，只用來決定圖鑑與商店卡片的色條顏色；
-商店上架不依稀有度加權（見 `ui-shop`「貨架組成」）。`cost` 是商店原價，實際售價 `max(8, round(cost × 0.8))`。
+`rarity` SHALL 是 `common`／`rare`／`epic`／`legend` 之一，用來決定圖鑑與商店卡片的色條顏色，以及沒填 `dp` 時的派遣點預設值；
+商店上架不依稀有度加權（見 `ui-shop`「開店與貨架內容」）。`cost` 是補給站原價，實際售價為 `max(8, round(cost × 0.5))`，一次買一張；
+`cost` 與派遣點 `dp` MUST NOT 混用。
 
 #### Scenario: 傳說零件上架
 - **WHEN** 商店洗牌抽到鯨魚
-- **THEN** 它與刺蝟有相同的上架機率，標價 `round(320 × 0.8) = 256`
+- **THEN** 它與刺蝟有相同的上架機率，標價 `round(420 × 0.5) = 210`
+
+### Requirement: 派遣點耗費
+`DB.dp(id)` SHALL 回傳擺上機台要花的派遣點：資料有 `dp` 就用 `dp`，沒填依稀有度（common 1、rare 2、epic 3、legend 3）。
+目前 39 種動物都有填 `dp`，範圍 1～4；鐵樁與設施為 0。預算規則見 `part-deck`「派遣點」。
+
+#### Scenario: 大象的耗費
+- **WHEN** 查詢大象（epic、`dp = 4`）
+- **THEN** 回傳 4，不是稀有度預設的 3
 
 ### Requirement: 零件數值表
-`PARTS` SHALL 包含下列 29 隻動物與場地石頭（w×h 為設計格；— 表示沒有該欄位）。
-欄位的值都必須有程式讀取；穿過層 `field` 的 `combo` 是穿過時加的連擊。
-除了新增的刺蝟、海膽、海豚與犰狳的 `pts`（11 → 13），數值沿用 v4.38 對應零件。
+`PARTS` SHALL 包含下列 39 種動物卡與場地石頭（w×h 為設計格；— 表示沒有該欄位）。
 
-#### Scenario: 中層零件
+#### Scenario: 實體動物
 - **WHEN** 讀取 `layer = 1`（實體）的動物
-- **THEN** 數值如下
+- **THEN** 數值如下（`bounce` 只決定彈性分級，見 `part-geometry`「彈性與固定推力分級」）
 
-| id | 名稱 | 區域 | shape | w×h | r／bar_r | bounce | pts | combo | eff | 其他 | rarity | cost |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| sparrow | 麻雀 | 空 | circle | 1×1 | r 19 | 0.72 | 5 | 1 | score | — | common | 40 |
-| parrot | 鸚鵡 | 空 | badge | 2×2 | r 40 | 0.7 | 5 | 3 | score | — | rare | 150 |
-| woodpecker | 啄木鳥 | 空 | badge | 1×1 | r 19 | 0.55 | 6 | 2 | kick | kick 430 | rare | 170 |
-| hummingbird | 蜂鳥 | 空 | rotor | 3×1 | bar_r 19 | 0.52 | 7 | 2 | rotor | spin 1 | rare | 160 |
-| peacock | 孔雀 | 空 | badge | 2×2 | r 40 | 0.55 | 3 | 1 | mult | mult_step 1.18 | rare | 180 |
-| bat | 蝙蝠 | 空 | poly | 2×2 | — | 1.0 | 9 | 2 | score | — | rare | 140 |
-| hedgehog | 刺蝟 | 陸 | circle | 1×1 | r 19 | 0.72 | 5 | 1 | score | — | common | 40 |
-| armadillo | 犰狳 | 陸 | circle | 1×1 | r 27 | 0.85 | 13 | 1 | score | — | common | 60 |
-| turtle | 烏龜 | 陸 | rect | 3×1 | bar_r 13 | 0.7 | 9 | 1 | score | — | common | 60 |
-| rhino | 犀牛 | 陸 | poly | 2×2 | — | 0.92 | 6 | 1 | score | — | common | 70 |
-| snake | 蛇 | 陸 | arc | 2×2 | — | 0.96 | 8 | 2 | score | — | rare | 150 |
-| kangaroo | 袋鼠 | 陸 | rect | 2×1 | bar_r 14 | 1.35 | 10 | 1 | kick | kick 620 | rare | 190 |
-| monkey | 猴子 | 陸 | rotor | 3×1 | bar_r 13 | 0.6 | 9 | 2 | swing | spin 1、swing_amp 42、swing_speed 2.4 | epic | 210 |
-| hamster | 倉鼠 | 陸 | rotor | 2×2 | bar_r 15 | 0.7 | 8 | 2 | wheel | spin 1、blades 2 | epic | 200 |
-| lion | 獅子 | 陸 | badge | 2×2 | r 38 | 0.62 | 18 | 1 | score | — | rare | 180 |
-| rabbit | 兔子 | 陸 | badge | 2×2 | r 40 | 0.72 | 10 | 1 | split | — | epic | 260 |
-| mole | 鼴鼠 | 陸 | badge | 2×2 | r 36 | 0.3 | 12 | 2 | portal | — | legend | 320 |
-| urchin | 海膽 | 海 | circle | 1×1 | r 19 | 0.72 | 5 | 1 | score | — | common | 40 |
-| crab | 螃蟹 | 海 | rect | 2×1 | bar_r 19 | 0.62 | 16 | 1 | score | — | epic | 220 |
-| dolphin | 海豚 | 海 | badge | 2×2 | r 34 | 0.6 | 8 | 2 | leap | leap 780 | epic | 220 |
+| id | 名稱 | 區域 | shape | w×h | r／bar_r | bounce | pts | combo | eff | 其他參數 | rarity | cost | dp |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| sparrow | 麻雀 | 空 | circle | 1×1 | r 19 | 0.72 | 4 | 1 | flock | flock_step 2 | common | 40 | 1 |
+| parrot | 鸚鵡 | 空 | badge | 2×2 | r 40 | 0.7 | 5 | 1 | echo | — | rare | 150 | 2 |
+| woodpecker | 啄木鳥 | 空 | badge | 1×1 | r 19 | 0.59 | 6 | 2 | kick | kick 430、peck 1、peck_r 2.5 | rare | 170 | 2 |
+| hummingbird | 蜂鳥 | 空 | rotor | 3×1 | bar_r 19 | 0.56 | 7 | 2 | rotor | spin 1 | rare | 160 | 2 |
+| peacock | 孔雀 | 空 | badge | 2×2 | r 40 | 0.59 | 3 | 1 | mult | relay_mul 1.25、relay_cap 2、tags bird | rare | 180 | 2 |
+| bat | 蝙蝠 | 空 | poly | 2×2 | — | 0.98 | 7 | 2 | charge | seek true、kick 620 | rare | 140 | 2 |
+| hedgehog | 刺蝟 | 陸 | circle | 1×1 | r 19 | 0.72 | 4 | 1 | thorn | thorn_n 3、thorn_bonus 30 | common | 40 | 1 |
+| armadillo | 犰狳 | 陸 | circle | 1×1 | r 27 | 0.8 | 6 | 1 | score | herd_region land、herd_min 4、herd_combo 2、tags shell | common | 60 | 2 |
+| turtle | 烏龜 | 陸 | rect | 3×1 | bar_r 13 | 0.7 | 4 | 1 | grow | grow_step 2、tags shell | common | 60 | 1 |
+| rhino | 犀牛 | 陸 | poly | 2×2 | — | 0.9 | 5 | 1 | charge | kick 650、face_deg 135、cone 120 | common | 70 | 2 |
+| snake | 蛇 | 陸 | arc | 2×2 | — | 0.94 | 8 | 2 | score | arc {r0: 0.52, r1: 1, deg: 150}、tags slide | rare | 150 | 2 |
+| kangaroo | 袋鼠 | 陸 | rect | 2×1 | bar_r 14 | 0.54 | 10 | 1 | catch | aim up、hold 0.15、throw 900、spread 12 | rare | 190 | 2 |
+| monkey | 猴子 | 陸 | badge | 2×2 | r 36 | 0.54 | 15 | 2 | catch | aim nearest、aim_region land、hold 0.25、throw 650 | epic | 260 | 2 |
+| hamster | 倉鼠 | 陸 | rotor | 2×2 | bar_r 15 | 0.7 | 14 | 2 | wheel | blades 2、spin 1 | epic | 250 | 3 |
+| lion | 獅子 | 陸 | badge | 2×2 | r 38 | 0.66 | 15 | 1 | roar | roar 2 | rare | 180 | 3 |
+| elephant | 大象 | 陸 | poly | 3×2 | — | 0.88 | 10 | 2 | catch | aim facing、hold 0.22、throw 900、kick 900、face_deg 0、gives heavy | epic | 260 | 4 |
+| giraffe | 長頸鹿 | 陸 | rect | 4×1 | bar_r 12 | 0.34 | 4 | 1 | guide | guide_pts 12、tags slide | rare | 180 | 2 |
+| rabbit | 兔子 | 陸 | badge | 2×2 | r 40 | 0.72 | 10 | 1 | split | p 0.6 | epic | 260 | 3 |
+| mole | 鼴鼠 | 陸 | badge | 2×2 | r 36 | 0.34 | 22 | 2 | portal | — | legend | 400 | 3 |
+| urchin | 海膽 | 海 | circle | 1×1 | r 19 | 0.72 | 4 | 1 | flock | flock_step 2 | common | 40 | 1 |
+| crab | 螃蟹 | 海 | rect | 2×1 | bar_r 19 | 0.54 | 16 | 1 | catch | aim side、hold 0.2、throw 600、spread 8 | epic | 270 | 2 |
+| dolphin | 海豚 | 海 | badge | 2×2 | r 34 | 0.64 | 14 | 2 | leap | leap 780、gives wet | epic | 270 | 2 |
+| hippo | 河馬 | 海 | poly | 3×2 | — | 0.44 | 14 | 1 | catch | aim facing、face_deg 0、hold 0.6、throw 750、throw_combo 3 | epic | 290 | 3 |
+| croc | 鱷魚 | 陸／海 | rect | 3×1 | bar_r 16 | 0.62 | 18 | 1 | croc | aim random、hold 0.35、throw 850、throw_combo 2、ramp_mul 1.35、ramp_deg -15 | epic | 300 | 3 |
+| frog | 青蛙 | 陸／海 | badge | 2×2 | r 34 | 0.88 | 10 | 1 | hop | hop_pts 15、hop_cells 2、hop_max 3、face_deg 0 | rare | 190 | 2 |
+| hermit | 寄居蟹 | 陸／海 | badge | 2×2 | r 34 | 0.5 | 12 | 1 | shell | shell_pts 20、shell_bare 10、shell_r 3 | rare | 240 | 3 |
+| kingfisher | 翠鳥 | 空／海 | badge | 2×2 | r 32 | 0.6 | 14 | 2 | dive | dive 900、launch 850、dive_combo 2、gives wet | rare | 200 | 4 |
+| otter | 水獺 | 陸／海 | rect | 2×1 | bar_r 14 | 0.55 | 12 | 1 | coin | coin_hit 2、coin_sea 3、coin_cap 12 | rare | 210 | 2 |
+| duck | 鴨子 | 空／陸／海 | badge | 2×2 | r 34 | 0.7 | 12 | 2 | carry | aim auto、hold 0.9、throw 520、keep_mul 0.3、throw_combo 2 | legend | 440 | 3 |
 
-#### Scenario: 上層與下層零件
-- **WHEN** 讀取 `layer = 0`（穿過）或 `layer = 2`（光環）的動物
-- **THEN** 數值如下（這些動物 `bounce = 0`、不碰撞，`pts` 只對洞口有意義；貓頭鷹 `p 1.8` 為重疊實體的分數倍率、老鷹 `p 1500` 為引力）
+#### Scenario: 光環與穿過型動物
+- **WHEN** 讀取 `layer = 0`（穿過，非終點站）或 `layer = 2`（光環）的動物
+- **THEN** 數值如下（`pts`、`bounce` 都是 0，不碰撞）
 
-| id | 名稱 | 區域 | 本體 | shape | w×h | combo | eff | 參數 | rarity | cost |
+| id | 名稱 | 區域 | 本體 | w×h | combo | eff | 參數 | rarity | cost | dp |
 |---|---|---|---|---|---|---|---|---|---|---|
-| eagle | 老鷹 | 空 | 光環 | field | 3×3 | 0 | magnet | r 118 px | rare | 200 |
-| owl | 貓頭鷹 | 空 | 光環 | field | 3×3 | 0 | focus | — | rare | 220 |
-| geese | 雁群 | 空 | 穿過 | field | 3×1 | 2 | accel | — | common | 90 |
-| snail | 蝸牛 | 陸 | 穿過 | field | 3×1 | 0 | decel | — | common | 90 |
-| sardine | 沙丁魚群 | 海 | 穿過 | field | 2×1 | 1 | boost | mult_step 1.1 | rare | 170 |
-| clam | 蛤蜊 | 海 | 穿過 | zone | 2×1 | 0 | pocket | pts 90、pocket_mult 1 | common | 60 |
-| starfish | 海星 | 海 | 穿過 | zone | 2×1 | 0 | pocket_copy | pts 60、pocket_mult 1 | epic | 260 |
-| eel | 電鰻 | 海 | 穿過 | zone | 2×1 | 0 | pocket_chain | pts 140、pocket_mult 1.5 | rare | 180 |
-| whale | 鯨魚 | 海 | 穿過 | zone | 3×1 | 0 | pocket | pts 160、pocket_mult 2 | legend | 320 |
+| eagle | 老鷹 | 空 | 光環 | 3×3 | 0 | catch | r 72 px、aim facing、face_deg 180、hold 0.3、throw 800 | rare | 200 | 2 |
+| owl | 貓頭鷹 | 空 | 光環 | 3×3 | 0 | focus | p 1.8 | rare | 220 | 3 |
+| geese | 雁群 | 空 | 穿過 | 3×1 | 2 | accel | tags slide | common | 90 | 1 |
+| snail | 蝸牛 | 陸 | 穿過 | 3×1 | 0 | decel | gives slime | common | 90 | 1 |
+| sardine | 沙丁魚群 | 海 | 穿過 | 2×1 | 1 | boost | relay_mul 1.12、gives fishy＋wet | rare | 170 | 2 |
+| penguin | 企鵝 | 海 | 穿過 | 3×1 | 1 | slide | slide_min 180、tags slide、ice true | rare | 150 | 2 |
 
-老鷹的引力半徑 118 px 是固定像素（設計值），不隨 `GS` 縮放，比它 6×6 格佔格框的一半大，所以引力範圍超出佔格框。
+#### Scenario: 終點站動物
+- **WHEN** 讀取 `shape = "zone"` 的動物
+- **THEN** 數值如下（都在海區、穿過型，`combo` 0）
+
+| id | 名稱 | w×h | pts | pocket_mult | eff | 其他參數 | rarity | cost | dp |
+|---|---|---|---|---|---|---|---|---|---|
+| clam | 蛤蜊 | 2×1 | 90 | 1 | pocket | reentry 1、spit same | common | 60 | 1 |
+| starfish | 海星 | 2×1 | 110 | 1 | pocket_copy | — | epic | 300 | 3 |
+| eel | 電鰻 | 2×1 | 140 | 1.5 | pocket_chain | gives volt、reentry 1、spit land | rare | 180 | 3 |
+| whale | 鯨魚 | 3×1 | 260 | 2.5 | pocket | gives wet、reentry 2、spit sky | legend | 420 | 3 |
 
 #### Scenario: 分身上限的說明
 - **WHEN** 查看兔子或海星的說明
-- **THEN** 說明寫的上限是「分身最多 2 層、場上最多 6 顆」，與 `ball-lifecycle` 的實際限制相同
+- **THEN** 說明寫的上限是「援軍最多 2 層、場上最多 6 隻」，與 `ball-lifecycle` 的一般分裂限制相同
 
 ### Requirement: 起始流派牌庫
 `SCHOOLS` SHALL 定義三套起始牌庫，開局依選擇的流派以 `DB.deck_for(id)` 取得牌庫副本（未知 id 退回第一套）。
-每套牌庫空、陸、海三區都至少有一張，且只用 `card_ids()` 裡的動物：
+每套牌庫空、陸、海三區都至少有一張，且只用 `card_ids()` 裡的動物；派遣點數值見 `part-deck`「派遣點」。
 
-| id | 名稱 | tag | 牌庫 |
-|---|---|---|---|
-| nail | 群獸流 | 密度 | 麻雀、刺蝟、海膽各 1、犰狳 ×3、犀牛 ×2（8 張） |
-| split | 繁殖流 | 增殖 | 兔子、麻雀、刺蝟、海膽、啄木鳥各 1（5 張） |
-| mult | 王者流 | 倍數 | 獅子 ×2、孔雀 ×2、麻雀、刺蝟、海膽各 1（7 張） |
+#### Scenario: 三套牌庫
+- **WHEN** 讀取 `SCHOOLS`
+- **THEN** 內容如下
 
-#### Scenario: 選分裂流開局
-- **WHEN** 玩家在封面選繁殖流
-- **THEN** 牌庫是 5 張：兔子、麻雀、刺蝟、海膽、啄木鳥各 1 張
-
-註：零件表沒有「唯一」欄位，商店買零件一律加兩張（見 `part-deck`），同一種動物可以有多張。
-`CLAUDE.md` 的「Unique parts must never duplicate」指的是同一張卡在循環中不得被複製，規則見 `part-deck`。
+| id | 名稱 | tag | 牌庫 | 總派遣點 |
+|---|---|---|---|---|
+| nail | 群獸流 | 密度 | 麻雀、海膽、犀牛、大象各 1、刺蝟 ×2、犰狳 ×2（8 張） | 14 |
+| split | 繁殖流 | 增殖 | 兔子、麻雀、刺蝟、海膽、啄木鳥各 1（5 張） | 8 |
+| mult | 王者流 | 倍數 | 獅子 ×2、孔雀 ×2、麻雀、刺蝟、海膽各 1（7 張） | 13 |
 
 ### Requirement: 海陸空三個放置區域
-盤面 SHALL 依列切成三個區域，每隻動物以資料欄位 `region` 指定只能放在哪一區（`sky`／`land`／`sea`；`any` 只給場地石頭用）。
-分界列定義在 `geom.gd`：`REGION_SKY_END = 5`、`REGION_SEA_START = 14`（設計列，乘 `GS` 後為第 10、28 列）。
+盤面 SHALL 依列切成三個區域，每隻動物以資料欄位 `region` 指定主要區域（`sky`／`land`／`sea`；`any` 只給鐵樁與部分設施用）。
+分界列定義在 `geom.gd`：`REGION_SKY_END = 8`、`REGION_SEA_START = 17`（設計列，乘 `GS` 後為第 16、34 列）。
 `part_db.gd` 的 `REGIONS` 提供名稱、簡稱與顏色，`REGION_ORDER = ["sky", "land", "sea"]`。
-三區首尾相接、蓋滿整個盤面。所有洞口動物都屬於海區（洞口貼最底列，最底列屬於海區）。
+三區首尾相接、蓋滿整個盤面。所有終點站動物都屬於海區（貼最底列，最底列屬於海區）。
 
 #### Scenario: 三區蓋滿盤面
 - **WHEN** 依序讀取空、陸、海的列範圍
-- **THEN** 得到 `[0, 10)`、`[10, 28)`、`[28, 38)`，首尾相接，各區資料如下
+- **THEN** 得到 `[0, 16)`、`[16, 34)`、`[34, 41)`，首尾相接，各區資料如下
 
 | region | 名稱 | 簡稱 | 列範圍（GS = 2） | 顏色 |
 |---|---|---|---|---|
-| sky | 天空 | 空 | `[0, 10)` | `#9fd4ff` |
-| land | 陸地 | 陸 | `[10, 28)` | `#9fd67a` |
-| sea | 海洋 | 海 | `[28, 38)` | `#4f9fe0` |
-| any | 場地 | 地 | `[0, 38)` | `#a9b8cd` |
+| sky | 天空 | 空 | `[0, 16)` | `#9fd4ff` |
+| land | 陸地 | 陸 | `[16, 34)` | `#9fd67a` |
+| sea | 海洋 | 海 | `[34, 41)` | `#4f9fe0` |
+| any | 場地 | 地 | `[0, 41)` | `#a9b8cd` |
+
+### Requirement: 跨區動物
+資料有 `regions` 清單的動物 SHALL 可以放在清單裡的任何一區，但佔格框 MUST 完全落在同一區內，不能跨分界線。
+`region` 仍是主要區域，用於圖鑑分頁、群居與地盤計數、抗爭道具的區域加成與獅吼換位。
+依區域改變能力的動物以佔格框最上列所在的區域判斷。
+
+#### Scenario: 六種跨區動物
+- **WHEN** 查詢可放區域
+- **THEN** 鱷魚、青蛙、寄居蟹、水獺為陸／海，翠鳥為空／海，鴨子為空／陸／海
+
+#### Scenario: 鴨子跨在分界線上
+- **WHEN** 想把鴨子（4 列高）放在 `cy = 14`（第 14～17 列，跨空與陸）
+- **THEN** 不可放置，原因是區域不符；放在 `cy = 16` 則可以
 
 ### Requirement: 區域查詢函式
-`part_db.gd` SHALL 提供區域查詢：`region_of(id)`、`region_info(region)`、`region_color(id)`、`region_rows_of(region)`、
-`region_rows(id)`（回傳 `[r0, r1)`）、`region_at_row(cy)`，以及 `region_fits(id, cy, h)`：
-佔格列範圍 `[cy, cy + h)` 完全落在該動物的區域內才為 true。
+`part_db.gd` SHALL 提供區域查詢：`region_of(id)`（主要區域）、`regions_of(id)`（全部可放區域）、`region_label(id)`（「陸／海」這種短標籤）、
+`region_info(region)`、`region_color(id)`、`region_rows_of(region)`、`region_rows(id)`（主要區域的 `[r0, r1)`）、`region_at_row(cy)`，以及 `region_fits(id, cy, h)`：
+佔格列範圍 `[cy, cy + h)` 完全落在該動物任何一個可放區域內才為 true。
 
 #### Scenario: 麻雀只能放在天空
-- **WHEN** 以 `region_fits("sparrow", 30, 2)` 查詢（第 30 列在海區）
+- **WHEN** 以 `region_fits("sparrow", 30, 2)` 查詢（第 30 列在陸區）
 - **THEN** 回傳 false；`region_fits("sparrow", 2, 2)` 回傳 true
 
 #### Scenario: 佔格跨出區域
-- **WHEN** 一隻 2 列高的陸區動物放在 `cy = 9`（第 9 列屬於天空）
+- **WHEN** 一隻 2 列高的陸區動物放在 `cy = 15`（第 15 列屬於天空）
 - **THEN** `region_fits` 回傳 false
 
 ### Requirement: 動物外觀資料
-每隻動物 SHALL 有 `look` 字典描述外觀特徵，繪圖程式只依 `look` 疊畫特徵（見 `part-geometry`「繪製順序與對應」），
+每隻動物 SHALL 有 `look` 字典描述外觀特徵，繪圖程式只依 `look` 疊畫特徵（見 `part-geometry`「動物特徵繪製」），
 MUST NOT 依零件 id 畫圖。支援的欄位：
 `eyes`（`dot`／`big`／`sleepy`）、`beak`（`short`／`long`／`hook`）、`ears`（`round`／`long`／`pointy`／`tuft`）、
-`spikes`（數量）、`shell`（`hex`／`band`／`spiral`）、`mane`、`horn`、`fan`、`fins`、`claws`、`whiskers`、`wings`、`scales`（布林）、
-`crest`（顏色）、`tail`（`curl`）、`flock`（數量，場地型群體）。
+`spikes`（數量）、`shell`（`hex`／`band`／`spiral`）、`crest`（顏色）、`tail`（`curl`）、`flock`（數量，場地型群體），
+以及布林欄位 `mane horn fan fins claws whiskers wings scales pouch trunk spots nostrils snout wide_mouth bill`。
+每隻動物另有 `lore`（加入陣線的理由，圖鑑與說明視窗顯示）；有 `sprite` 的動物改用貼圖（見 `part-geometry`「貼圖動物」）。
 
 #### Scenario: 新增一隻動物
 - **WHEN** 在 `PARTS` 加一筆有 `region` 與 `look` 的資料
 - **THEN** 它在盤面、手牌圖示與圖鑑都畫出對應特徵，放置限制自動生效，不需修改其他程式
 
 ### Requirement: 場地石頭
-`PARTS` SHALL 有一筆 `stone`（石頭，`region = "any"`、`wild = true`、circle 1×1、r 19、bounce 0.72、pts 5、combo 1、cost 0），
-只用來當每關開局撒在盤面上的起始釘。`DB.card_ids()` 回傳所有非 `wild` 的 id，
-商店上架池、圖鑑與起始牌庫 MUST 只使用 `card_ids()`，所以石頭不會出現在卡片、商店或圖鑑中。
+`PARTS` SHALL 有一筆 `stone`（園方鐵樁，`region = "any"`、`wild = true`、circle 1×1、r 19、bounce 0.72、pts 5、combo 1、cost 0、dp 0），
+只用來當每關開局撒在盤面上的起始釘。`DB.card_ids()` 回傳所有非 `wild` 的 id（39 個），
+商店上架池、圖鑑與起始牌庫 MUST 只使用 `card_ids()`，所以鐵樁與園方設施不會出現在卡片、商店或牌庫中。
 
 #### Scenario: 商店不賣石頭
 - **WHEN** 商店洗牌
-- **THEN** 上架候選來自 `DB.card_ids()`，不含 `stone`
+- **THEN** 上架候選來自 `DB.card_ids()`，不含 `stone` 與任何園方設施
+
+### Requirement: 每零件每球一次的動物效果
+實體動物被撞時 SHALL 每次有效碰撞都給基本點數與接力；`eff` 效果對同一顆球只觸發一次（以 meta `used` 記錄零件 idx），
+兔子與蜂巢珠分裂出的分身 MUST 繼承 `used` 的複本。穿過型與光環的效果同樣每顆球每個零件一次（meta `field_used`），觸發時接力加上資料的 `combo`（老鷹除外）。
+效果觸發後，依序處理啄木鳥的叩擊、`gives` 狀態、`tags` 標籤效果。
+連鎖深度 `depth` 超過 `TRIGGER_DEPTH = 3` 時 MUST NOT 再觸發任何動物效果；分身深度 +1、每次被終點站吐回 +1，
+貓頭鷹重觸發與啄木鳥補刀期間暫時 +1。
+在碰撞回呼中需要增刪或搬動節點的效果 MUST 以 `call_deferred` 延後，執行時球已失效或已結算就放棄。
+
+#### Scenario: 第二次撞同一隻兔子
+- **WHEN** 一顆球第二次撞到同一隻兔子
+- **THEN** 照常給點數與接力，但不再擲分裂
+
+#### Scenario: 分身繼承已觸發紀錄
+- **WHEN** 球撞過孔雀 A 之後分裂
+- **THEN** 分身撞到 A 時不會再開屏
+
+### Requirement: 得分型效果
+`score` SHALL 沒有額外效果。`flock` 與地盤由盤面計算（見 `part-board`「群居與地盤加成」）。其他得分型效果：
+- `grow`（烏龜）：每次有效碰撞後 `grow_add += grow_step`（2），上限為 `pts × 2`（8），換關歸零。這不受每球一次限制。
+- `thorn`（刺蝟）：小豬帶刺次數變成至少 `thorn_n`（3），撞碎獎勵變成至少 `thorn_bonus`（30）。帶刺時撞鐵樁或可拆設施用掉一根刺，削 2 點耐久（刀珠 3），撞碎時聲勢 +獎勵。
+- `coin`（水獺）：代幣 +`coin_hit`（2），擺在海區改為 +`coin_sea`（3）；同一隻每關最多給 `coin_cap`（12）代幣。
+
+#### Scenario: 烏龜成長
+- **WHEN** 同一關內烏龜被撞第 6 次
+- **THEN** 這次的基本點數是 `4 + 8 = 12`（前 4 次撞擊後加成已滿）
+
+#### Scenario: 帶刺撞鐵樁
+- **WHEN** 一般小豬撞過刺蝟後，撞上剩 2 點耐久的鐵樁
+- **THEN** 鐵樁碎掉，除了一般碎裂獎勵外聲勢再 +30，帶刺剩 2 次
+
+### Requirement: 彈射型效果
+彈射型效果 SHALL 在撞到時改變球速：
+
+| `eff` | 動物 | 效果 |
+|---|---|---|
+| `kick` | 啄木鳥 | 沿「零件中心 → 球」方向加 `kick`（430 → 779 px/s） |
+| `rotor` | 蜂鳥 | 沿目前速度的垂直方向加 304.5 px/s × 旋轉方向 |
+| `wheel` | 倉鼠 | 切線加 319 px/s × 旋轉方向，法線加 130.5 px/s，之後檢查音爆 |
+| `charge` | 犀牛、蝙蝠 | 球速直接設為衝撞方向 × `kick`（犀牛 650 → 1178、蝙蝠 620 → 1124 px/s） |
+| `leap` | 海豚 | 球速設為 `(side × 232 + v.x × 0.3, −leap)`，`leap` 780 → 1414 px/s，`side` 是球在中心右側 ? +1 : −1 |
+| `dive` | 翠鳥 | 空區：`(v.x × 0.25, +1631)` 並接力 +2；海區：`(v.x × 0.25, −1541)` |
+
+#### Scenario: 海豚把球拋上去
+- **WHEN** 一顆以 `(0, 300)` 下落的球從海豚右側撞上海豚
+- **THEN** 球速變成 `(232, −1413.75)`，小豬濕透
+- **AND** 同一顆球再撞同一隻海豚時不再被拋起
+
+### Requirement: 衝撞方向
+`charge` SHALL 依動物決定衝撞方向：
+- 犀牛的衝撞方向是面向（`rot + face_deg 135°`，0° 為朝上、順時針）；球 MUST 位於面向左右各 60°（`cone` 120）內才觸發，從背面撞只是一般碰撞，也不消耗這一次。
+- 蝙蝠從任何方向撞都觸發，方向指向目標：依序為「貓頭鷹罩住、`pts + cost × 0.05` 最高的實體動物」「小豬濕透時最近一隻會給濕透的實體動物；帶電時最近一隻會給帶電的動物，包含終點站的電鰻」「最近一隻這顆球還沒觸發過的實體動物」「最近的任何實體動物」；都沒有就不改變球速。
+- 衝撞與象鼻速度受抗爭道具 `charge_mul` 放大，並可加接力。
+
+#### Scenario: 撞犀牛背面
+- **WHEN** 小豬從 0° 犀牛的左上方撞上
+- **THEN** 只有一般反彈；之後從右下斜面撞上時仍會衝撞
+
+#### Scenario: 帶電的小豬撞蝙蝠
+- **WHEN** 盤面上有電鰻，沒有貓頭鷹罩住任何動物，帶電的小豬撞上蝙蝠
+- **THEN** 小豬朝電鰻的方向衝撞，即使旁邊有更近的實體動物
+
+### Requirement: 接住再丟
+`eff` 為 `catch`、`carry`，以及擺在陸區的 `croc` SHALL 在下一幀凍結小豬、0.08 秒內移到動物身邊，停留 `hold` 秒後以 `throw` 沿丟出方向射出，接力加 `throw_combo`。
+被接住期間壽命暫停，不做卡球與落地判定。同一顆球一生最多被接住 `CATCH_MAX = 6` 次（所有動物合計）；正在被接住、走導軌的球 MUST NOT 再被接住。
+
+起手位置（小豬停留與射出的位置）預設在丟出方向上、緊貼動物外側。這個位置會跟牆或別的實體零件重疊時（`board.spot_free` 判定），
+系統 SHALL 從丟出方向往兩旁每 10° 找一個放得下的位置，先試小豬所在的那一側，最多到 80°；都放不下時留在小豬現在的位置。
+丟出方向 MUST 維持不變，只有猴子從新的起手位置重新瞄準同一個目標。預設位置放得下時不做任何調整。
+螃蟹另有換邊規則，見「接住型動物的交互」。
+
+#### Scenario: 起手位置被鄰居擋住
+- **WHEN** 0° 的大象正上方緊鄰另一隻實體動物，小豬撞上大象
+- **THEN** 小豬從大象上方偏旁邊的空位射出，方向仍是正上方，不會被放進鄰居的身體裡
+
+#### Scenario: 朝牆丟
+- **WHEN** 大象貼著右牆、象鼻朝右，小豬撞上牠
+- **THEN** 起手位置留在盤面內，小豬不會被放到牆外或發射通道裡
+
+#### Scenario: 各動物的參數
+- **WHEN** 小豬被接住
+- **THEN** 停留、速度與方向如下
+
+| 動物 | 停留 | 丟出 | 方向 | 丟出接力 |
+|---|---|---|---|---|
+| 老鷹 | 0.3 秒 | 800 → 1450 px/s | 面向（`face_deg 180`，0° 時朝下） | 0 |
+| 袋鼠 | 0.15 秒 | 900 → 1631 | 往上，左右隨機 12° 內 | 0 |
+| 猴子 | 0.25 秒 | 650 → 1178 | 最近的陸區實體夥伴，往上補償重力落差；沒有就往下 | 0 |
+| 大象 | 0.22 秒 | 900 → 1631 | 象鼻面向（0° 時朝上） | 0 |
+| 螃蟹 | 0.2 秒 | 600 → 1087.5 | 往左或右橫丟，再偏 8° 內；選邊與瞄準見「接住型動物的交互」 | 0 |
+| 河馬 | 0.6 秒 | 750 → 1359 | 面向（0° 時朝上） | +3 |
+| 鱷魚（陸區） | 0.35 秒 | 850 → 1541 | 朝上左右各 150° 內隨機，不往正下方 60° 丟 | +2 |
+| 鴨子 | 0.9 秒 | 520 → 942.5，再加原速度 30%（最多 609 px/s） | 空區往上、陸區往左或右、海區往下 | +2 |
+
+#### Scenario: 老鷹的範圍
+- **WHEN** 小豬球心進入老鷹中心 72 px 內（帶魚腥時 144 px）
+- **THEN** 小豬被抓走，每隻老鷹對同一顆球只抓一次，不加接力
+
+### Requirement: 接住型動物的交互
+接住時 SHALL 依小豬的狀態與盤面追加效果：
+- **螃蟹**：目標是離小豬最近的終點站動物（`shape = "zone"`）或河馬，MUST NOT 把沙丁魚群、企鵝等穿過型動物當目標。
+  有目標時朝目標那一側橫丟（垂直分量夾在 ±0.14）；沒有目標時照原本隨機往左或右。起手位置 MUST 跟丟出方向在螃蟹的同一側。
+  起手位置依這次的丟出角度（含 ±8° 隨機偏移）計算，放得下就往那一側丟，即使旁邊有別的動物；
+  有左右牆或別的實體零件、放不下小豬時，改丟另一側（不瞄準，略微朝上）；兩側都放不下時，留在小豬現在的位置往正上方拋。
+  小豬帶刺、掛流星錘或帶電時，之後每次撞鐵樁多削 1 點耐久。
+- **猴子**：依狀態指定目標（魚腥 → 最近的河馬、超重 → 犀牛、帶電 → 硬殼動物），之後撞到該目標那一下聲勢 ×1.5、接力 +1；小豬帶黏液時丟出速度 ×1.3。
+- **袋鼠**：小豬帶魚腥或是分身時，下一次撞到動物聲勢 ×2；丟出時位在老鷹圈內或猴子身邊（49 px 內）再接力 +3。
+- **大象**：濕透的小豬撞上時，形狀中心在大象佔格框外 1.5 設計格內的實體動物（含大象自己）被淋濕 5 秒，下一顆碰到牠們的小豬濕透。
+- **河馬**：含住期間把 86 px 內（帶魚腥時 172 px）的其他小豬吸進來：聲勢合併、合體層數 +1（再加對方的層數）、狀態各續 3 秒並變超重；每滿 0.2 秒目前聲勢 ×1.15，含住 0.6 秒共發酵 2 次（約 ×1.32，第 3 次來不及觸發就丟出）。
+
+合體層數為 n 的小豬每次撞動物，聲勢 MUST 乘 `1 + n`。
+
+#### Scenario: 河馬發酵
+- **WHEN** 聲勢 100 的小豬在河馬嘴裡滿 0.2 秒，附近沒有其他小豬
+- **THEN** 聲勢變成 115
+
+#### Scenario: 水砲淋濕鄰居
+- **WHEN** 濕透的小豬撞上大象，大象旁邊緊鄰一隻獅子
+- **THEN** 獅子被淋濕，5 秒內下一顆撞到獅子的小豬濕透
+
+#### Scenario: 智慧傳球命中
+- **WHEN** 帶魚腥的小豬被猴子接住，盤面上有河馬，丟出後撞到那隻河馬
+- **THEN** 那次撞擊的聲勢 ×1.5、接力再 +1
+
+#### Scenario: 螃蟹不把魚群當洞口
+- **WHEN** 盤面上沙丁魚群在螃蟹右邊很近、蛤蜊在左邊較遠，小豬被螃蟹接住
+- **THEN** 小豬從螃蟹左側往左橫丟；盤面上只有沙丁魚群或企鵝時，往左或往右隨機
+
+#### Scenario: 目標在牆邊
+- **WHEN** 螃蟹貼著左牆，目標蛤蜊也在左牆邊，左側放不下小豬
+- **THEN** 小豬從螃蟹右側往右丟出，不會卡進牆裡
+
+#### Scenario: 目標側被動物擋住
+- **WHEN** 目標在右邊，螃蟹右側緊鄰一隻海豚，這次的起手位置會跟海豚重疊
+- **THEN** 小豬從螃蟹左側往左丟出
+
+#### Scenario: 兩側都被擋住
+- **WHEN** 螃蟹左右兩側都有其他動物，兩側的起手位置都放不下小豬
+- **THEN** 小豬從被接住的位置往正上方拋，不會被放進鄰居的身體裡
+
+註：猴子的指定目標只決定加成，不改變丟出方向。
+
+### Requirement: 導引與鱷魚斜坡
+`guide`（長頸鹿）SHALL 讓小豬貼著身體、沿長軸等速滑到底再放出去，滑到底時聲勢 +`round(12 × boost × 2.4)`（再乘球種加成）。
+方向取撞上時沿長軸的速度分量，分量小於 80 px/s 時往下滑；滑行與放出速度為原速度夾在 609～1305 px/s。
+`croc`（鱷魚）擺在海區時 SHALL 不接住，改把速度往正上方轉 15°（`ramp_deg` 只看大小）、速率 ×1.35，左右對稱：
+- 速度離正上方不到 15° 時轉成正上方，MUST NOT 轉過頭；已經朝正上方時方向不變。
+- 速度朝正下方時，往小豬所在的那一側轉（在鱷魚中心右邊就往右）；剛好在正中央時往右。
+
+#### Scenario: 直擺的長頸鹿
+- **WHEN** 小豬以 400 px/s 撞上 90° 的長頸鹿並往下滑
+- **THEN** 以 609 px/s 滑到脖子底端放出，沒有貓頭鷹時聲勢 +29
+
+#### Scenario: 海區的鱷魚
+- **WHEN** 小豬以 `(600, 0)` 碰到海區的鱷魚
+- **THEN** 速率變成 810 px/s，方向往上偏 15°
+
+#### Scenario: 往左碰到海區的鱷魚
+- **WHEN** 小豬以 `(−600, 0)` 碰到海區的鱷魚
+- **THEN** 速率變成 810 px/s，方向同樣往上偏 15°，仍往左走
+
+#### Scenario: 幾乎朝正上方
+- **WHEN** 小豬以離正上方 10° 的方向碰到海區的鱷魚
+- **THEN** 方向變成正上方，速率 ×1.35
+
+### Requirement: 穿過型動物效果
+穿過型動物以佔格框外擴 2 px 判定，SHALL 依 `eff` 生效：
+
+| `eff` | 動物 | 效果 |
+|---|---|---|
+| `accel` | 雁群 | `v = v × 1.10 + (0, 377)`，之後檢查音爆 |
+| `decel` | 蝸牛 | 速度 ×0.62，再掛上黏液（黏液本身也會讓速度 ×0.62） |
+| `slide` | 企鵝 | 方向轉成 `rot` 方向（0° 朝右），速率不變、最低 261 px/s |
+| `boost` | 沙丁魚群 | ×接力 ×1.12，掛上魚腥與濕透 |
+
+- 濕透的小豬穿過企鵝時 SHALL 解除濕透、速度再 ×1.6 並結霜；結霜的小豬下一次計分的撞擊（動物或鐵樁）碰撞聲勢 ×2，之後結霜 MUST 消失。
+- 有效接力大於 1 時，穿過企鵝聲勢 +5 × 有效接力，接力不消耗。
+- 盤面上有海豚或企鵝時，**原本就帶魚腥**的小豬穿過沙丁魚群再觸發一次 ×1.12，每球每群一次。
+
+#### Scenario: 穿過雁群
+- **WHEN** 小豬以 `(0, 400)` 第一次進入雁群
+- **THEN** 速度變成 `(0, 817)`、接力 +2；同一顆球再次進入同一群時沒有效果
+
+#### Scenario: 穿過蝸牛
+- **WHEN** 小豬以 500 px/s 穿過蝸牛
+- **THEN** 速度降到 `500 × 0.62 × 0.62 ≈ 192 px/s`，並帶上黏液
+
+#### Scenario: 接力轉聲勢
+- **WHEN** 接力 5、×接力 1.0 時穿過企鵝
+- **THEN** 接力先加到 6，聲勢 +30
+
+#### Scenario: 結霜撞動物
+- **WHEN** 結霜的基本珠撞到 `pts = 10` 的動物，沒有其他加成，接著再撞另一隻同點數的動物
+- **THEN** 第一次聲勢 +48，第二次 +24
+
+### Requirement: 孔雀開屏
+`mult`（孔雀）SHALL 把 ×接力乘上 `relay_mul`（1.25）× 生態加成；生態加成為 `1 + 0.05 ×（盤面上不同鳥類種數 − 1）`，
+鳥類為麻雀、鸚鵡、啄木鳥、蜂鳥、孔雀、蝙蝠、老鷹、貓頭鷹、雁群。
+同一顆球開屏合計 MUST NOT 超過 `relay_cap`（2）次，所有孔雀共用。
+
+#### Scenario: 三種鳥
+- **WHEN** 盤面上有孔雀、麻雀、貓頭鷹（沒有罩住孔雀），小豬撞上孔雀
+- **THEN** ×接力乘上 `1.25 × 1.10 = 1.375`
+
+#### Scenario: 第三隻孔雀
+- **WHEN** 同一顆球先後撞上三隻孔雀
+- **THEN** 只有前兩隻開屏
+
+### Requirement: 模仿
+`echo`（鸚鵡）SHALL 重播這顆球上一隻觸發效果的動物：先加一次那隻動物的碰撞點數（含牠的群居與成長、用鸚鵡的聚光燈加成），
+再以鸚鵡的位置與旋轉角執行牠的效果。鐵樁不算「上一隻」；還沒碰過別的動物、或那隻已不在盤面上時只有鸚鵡自己的基本分。
+MUST NOT 模仿另一隻鸚鵡；模仿長頸鹿只加點數。模仿的對象有 `relay_mul` 時 ×接力再乘 1.2。
+模仿獅子時，0.4 秒後再加一次吼叫的接力。
+
+#### Scenario: 模仿孔雀
+- **WHEN** 小豬撞過孔雀（盤面鳥類只有孔雀與鸚鵡）後撞上鸚鵡，且這顆球只開屏過一次
+- **THEN** ×接力乘上 1.2，再乘上 `1.25 × 1.05`
+
+### Requirement: 分裂
+`split`（兔子）SHALL 以機率 `p`（0.6）在下一幀分裂出一隻援軍；來源球已是第 2 層分身時不分裂。
+援軍生成在來源附近（x ±12、y −2），速度為來源 `× 0.72` 再加 x ±232、y −58～130.5 px/s 的隨機量，
+`splits = 來源 + 1`，並繼承球種、`used`、全部狀態與背上的麻雀。
+場上已有 6 隻時 MUST NOT 生成新球，改為來源球合體層數 +1、聲勢 +6、接力 +1。
+
+#### Scenario: 第二層分身不能再分裂
+- **WHEN** 一顆 `splits == 2` 的分身撞到兔子
+- **THEN** 不產生新分身
+
+#### Scenario: 滿場分裂
+- **WHEN** 場上已有 6 隻小豬，其中一隻撞兔子並擲中分裂
+- **THEN** 不產生新球，那隻小豬聲勢 +6、接力 +1、層數 +1
+
+### Requirement: 地道傳送
+`portal`（鼴鼠）SHALL 在下一幀傳送，同一顆球 260 ms 內不能重複傳送。出口依序為：臨時洞口（隨機挑一個）、
+第一隻其他存活的鼴鼠、盤面上方的隨機點（`x ∈ [135, 544]`、`y ∈ [359, 559]`）。
+小豬放到出口上方 46 px，速率 `max(|v|, 1015)`、方向在朝下 60°～120° 隨機。
+帶魚腥的小豬從臨時洞口出來時接力 +2。
+場上有鼴鼠時，每碎一根鐵樁就在原位多一個臨時洞口，每關最多 `MOLE_HOLES = 3` 個。
+臨時洞口 MUST 只在當關有效，換關與開新局時全部清除。
+
+#### Scenario: 只有一隻鼴鼠
+- **WHEN** 盤面上只有一隻鼴鼠、沒有臨時洞口，小豬撞到牠
+- **THEN** 小豬被傳送到盤面上方的隨機位置，並往下射出
+
+#### Scenario: 換關後的洞口
+- **WHEN** 第 1 關挖了 3 個臨時洞口後進入第 2 關
+- **THEN** 第 2 關開始時沒有臨時洞口，碎鐵樁可以再挖最多 3 個
+
+### Requirement: 獅吼
+`roar`（獅子）SHALL 讓整投接力加 `roar（2）× 場上小豬數`，並讓盤面上的實體動物換位（見 `part-board`「獅吼換位」）。
+吼叫 MUST NOT 生成新球，也不提供落地救球。
+
+#### Scenario: 三隻小豬在場
+- **WHEN** 場上有 3 隻小豬時其中一隻撞到獅子
+- **THEN** 接力除了基本 +1 之外再 +6，其他實體動物在下一幀換位
+
+### Requirement: 青蛙跳與寄居蟹換殼
+- `hop`（青蛙）SHALL 先給聲勢 +`hop_pts`（15），再於下一幀朝面向（0° 朝上，隨 `rot` 轉）跳 `hop_cells`（2）設計格；放不下就跳一半，再放不下留在原地。
+  每次嘗試都算一次跳躍，每關最多 `hop_max`（3）次；次數用完後仍給 +15。
+- `shell`（寄居蟹）SHALL 每關只生效一次：把 `shell_r`（3）設計格內最近的園方設施移除並聲勢 +`shell_pts`（20）；範圍內沒有設施時聲勢 +`shell_bare`（10），同樣用掉這一次。
+
+#### Scenario: 青蛙被擋住
+- **WHEN** 0° 的青蛙上方 4 格被別的動物佔住、但往上 2 格放得下
+- **THEN** 青蛙往上移 2 格（1 設計格），小豬聲勢 +15
+
+#### Scenario: 寄居蟹吃柵欄
+- **WHEN** 寄居蟹第一次被撞，3 設計格內有一座電擊柵欄
+- **THEN** 柵欄直接消失、聲勢 +20，不給柵欄的拆除獎勵
+
+### Requirement: 啄木鳥叩擊
+有 `peck` 欄位的動物（啄木鳥）觸發效果時 SHALL 對 `peck_r`（2.5）設計格內最近的鐵樁或可拆設施削 `peck`（1）點耐久。
+範圍內沒有可啄的目標時，改為啄 5 設計格內最近的實體動物：接力 +2，並對這顆球再執行一次那隻動物的效果。
+
+#### Scenario: 附近沒有鐵樁
+- **WHEN** 小豬撞啄木鳥，5 設計格內只有一隻獅子
+- **THEN** 接力 +2，而且獅子吼叫一次
+
+### Requirement: 貓頭鷹重觸發
+被貓頭鷹佔格框罩住的實體動物，觸發效果後 SHALL 再執行一次同樣的效果，每顆球每隻動物限一次；另外享有聲勢 ×1.8（見 `part-board`「聚光燈強化」）。
+鐵樁、園方設施與鸚鵡的模仿 MUST NOT 重觸發。
+「前後兩次之間」的效果，同一次碰觸 MUST 只算一次：重觸發不會讓滑道自己接駁自己，也不會把硬殼剛存進去的電立刻放掉。
+原本那次就接駁或放電時，效果照算一次。
+
+#### Scenario: 罩住獅子
+- **WHEN** 場上 1 隻小豬撞到被貓頭鷹罩住的獅子
+- **THEN** 吼叫兩次，接力共 +1 +2 +2，碰撞聲勢 `round(15 × 1.8 × 2.4) = 65`
+
+#### Scenario: 重觸發滑道
+- **WHEN** 1.2 秒內沒有碰過其他滑道的小豬撞上會被重觸發的蛇
+- **THEN** ×接力不乘 1.25；若前一秒才穿過雁群，則只乘一次 1.25
+
+#### Scenario: 重觸發硬殼
+- **WHEN** 帶電的小豬撞上會被重觸發、還沒充電的犰狳
+- **THEN** 小豬失去帶電、殼保持充電，下一隻不帶電的小豬撞上時才得到帶電
+
+### Requirement: 給予狀態
+資料有 `gives` 的動物 SHALL 在效果觸發時（終點站則在進站時）給小豬對應狀態，狀態規則見 `ball-states`。
+
+#### Scenario: 狀態來源
+- **WHEN** 小豬觸發下列動物
+- **THEN** 得到的狀態如下
+
+| 動物 | 狀態 |
+|---|---|
+| 蝸牛 | 黏液 |
+| 海豚、翠鳥（空區與海區都給）、鯨魚 | 濕透 |
+| 沙丁魚群 | 魚腥＋濕透 |
+| 大象 | 超重 |
+| 電鰻 | 帶電 |
+
+### Requirement: 標籤交互
+- **硬殼**（`shell`，犰狳、烏龜）：帶電小豬觸發時 SHALL 解除帶電，把殼充成電容；之後第一隻不帶電的小豬觸發時得到帶電並用掉電容。
+- **滑道**（`slide`，雁群、蛇、長頸鹿、企鵝）：同一顆球兩次觸發滑道間隔在 1.2 秒內時，×接力 MUST 乘 1.25。
+- **流星錘**：帶黏液的小豬觸發刺蝟時掛上流星錘，之後沒有帶刺時撞鐵樁也多削 2 點耐久。
+- **搭便車**：帶黏液的小豬觸發麻雀時背上一隻（最多 3 隻）並接力 +2；穿過雁群時麻雀散開，附近 1.6 設計格內每有一隻實體動物（最多背上的隻數）接力 +2、聲勢 +8。
+- **震波**：超重小豬觸發硬殼或衝撞型動物時，中心 1 設計格內每個零件各給接力 +1、聲勢 +8，每顆球每個零件一次。
+
+#### Scenario: 電容接力
+- **WHEN** 帶電小豬撞犰狳，下一隻普通小豬再撞同一隻犰狳
+- **THEN** 第一隻失去帶電，第二隻得到帶電
+
+#### Scenario: 滑道接駁
+- **WHEN** 小豬穿過雁群後 1 秒內撞上蛇
+- **THEN** ×接力乘 1.25
+
+### Requirement: 旋轉動物甩狀態
+蜂鳥與倉鼠觸發效果時，SHALL 依小豬狀態追加：帶電 → 接力 +3、聲勢 +24；否則帶黏液 → 自己與周圍 1 設計格內的實體動物沾上黏液 3 秒，下一顆碰到牠的小豬得到黏液並用掉。
+「周圍」從甩膠動物的佔格框邊緣量到對方的形狀中心，所以緊鄰的動物都會沾到。
+
+#### Scenario: 帶電撞倉鼠
+- **WHEN** 帶電小豬第一次撞倉鼠
+- **THEN** 除了基本點數與接力 +2 之外，再接力 +3、聲勢 +24
+
+#### Scenario: 帶黏液撞倉鼠
+- **WHEN** 倉鼠旁邊緊鄰一隻獅子，另一隻刺蝟離倉鼠的佔格框超過 1 設計格，帶黏液的小豬撞上倉鼠
+- **THEN** 倉鼠與獅子沾上黏液，刺蝟沒有
+
+### Requirement: 掃蕩相鄰動物
+小豬觸發蛇或長頸鹿時 SHALL 對中心約 52.7 px 內的其他實體動物各補一次半額點數（`pts × 2.4 × 0.5`），每顆球每隻蛇或長頸鹿一次。
+帶黏液的小豬貼近長頸鹿身體時也會掃蕩。
+
+#### Scenario: 蛇旁邊的刺蝟
+- **WHEN** 小豬撞到蛇，範圍內有一隻刺蝟（`pts 4`）
+- **THEN** 聲勢額外 +4.8
+
+### Requirement: 慢球養分
+帶黏液的小豬在下列位置時，SHALL 每 0.25 秒得到一次養分：
+老鷹中心 72 px 內聲勢 +5、接力 +1；貼近長頸鹿身體（表面外 26 px 內）聲勢 +4；孔雀中心 48.8 px 內聲勢 +6。
+
+#### Scenario: 停在長頸鹿旁
+- **WHEN** 帶黏液的小豬貼著長頸鹿身體停留 0.5 秒，沒有被導引
+- **THEN** 至少得到兩次 +4 聲勢
+
+註：孔雀半徑 40、小豬半徑 25，球心到孔雀中心至少約 65 px，所以孔雀的養分在正常碰撞下觸發不到。
+
+### Requirement: 鐵樁碎裂連鎖
+小豬撞碎鐵樁或犀牛拆遷震碎目標時，SHALL 觸發：
+每隻硬殼動物讓分裂層數最少的小豬聲勢 +8；有鼴鼠時多一個臨時洞口（見「地道傳送」）；3 設計格內的刺蝟升級為鋼刺，本關有效。
+小豬觸發鋼刺刺蝟時，帶刺撞碎鐵樁的獎勵為 `thorn_bonus × 3`（90），不是原本的 30；同一隻刺蝟 MUST 只升級一次。
+碎樁升級與鐵屑強化是同一種鋼刺，同一顆球的獎勵 MUST NOT 超過 `thorn_bonus × 3`；已經是 90 時再強化只多 2 根刺（見「鐵屑」）。
+小豬直接撞碎鐵樁時另外帶走 2 片鐵屑。啄木鳥啄碎的鐵樁 MUST NOT 觸發這些連鎖。
+
+#### Scenario: 拆樁共振
+- **WHEN** 場上有 2 隻犰狳與 1 隻烏龜，小豬撞碎一根鐵樁
+- **THEN** 主小豬聲勢額外 +24，撞碎的小豬多 2 片鐵屑
+
+#### Scenario: 鋼刺刺蝟
+- **WHEN** 刺蝟 3 設計格內先後碎了兩根鐵樁，之後沒有鐵屑的小豬觸發牠，再用刺撞碎一根鐵樁
+- **THEN** 撞碎時帶刺獎勵為 90，不是 30 也不是 270
+
+#### Scenario: 換關重置
+- **WHEN** 鋼刺刺蝟回到牌庫，下一關重新擺上機台
+- **THEN** 牠是普通刺蝟，帶刺獎勵為 30
+
+### Requirement: 鐵屑
+小豬身上的鐵屑 SHALL 在觸發下列動物時用掉：
+- 刺蝟：鐵屑全部用掉，這顆球的撞碎獎勵變成 `thorn_bonus × 3`（90）、帶刺次數再 +2。獎勵已經是 90 時只加帶刺次數，
+  不論是撞第二隻刺蝟、鸚鵡模仿、貓頭鷹重觸發或鋼刺刺蝟。
+- 烏龜：每 2 片把板子加長一級，最多 2 級，任何角度加長的量都一樣（見 `part-geometry`「桿子加長」），有加長時引發一次震波。
+
+#### Scenario: 帶鐵屑撞刺蝟
+- **WHEN** 帶 2 片鐵屑、沒有帶刺的小豬撞刺蝟
+- **THEN** 帶刺 5 次、撞碎獎勵 90，鐵屑歸零
+
+#### Scenario: 第二次用鐵屑強化
+- **WHEN** 同一顆球先帶鐵屑撞刺蝟，再撞碎鐵樁拿到鐵屑，接著撞第二隻刺蝟或模仿刺蝟的鸚鵡
+- **THEN** 鐵屑歸零、帶刺次數再 +2，撞碎獎勵仍是 90，不是 270
+
+#### Scenario: 帶鐵屑撞直擺的烏龜
+- **WHEN** 帶 4 片鐵屑的小豬第一次撞到 90° 的烏龜
+- **THEN** 板子全長從 122 px 變成 154 px，跟平擺時相同，鐵屑歸零並引發一次震波
+
+### Requirement: 犀牛拆遷
+超重或這顆球已經音爆過的小豬從正面撞上犀牛時，SHALL 震碎中心 1.5 設計格內所有鐵樁與可拆設施，每個給 2 片鐵屑並觸發「鐵樁碎裂連鎖」，再引發一次震波。
+這樣碎掉的鐵樁與設施 MUST NOT 給撞碎或拆除獎勵。
+
+#### Scenario: 超重撞犀牛
+- **WHEN** 超重小豬從正面撞犀牛，1.5 設計格內有 2 根鐵樁
+- **THEN** 兩根都消失，小豬多 4 片鐵屑
+
+### Requirement: 終點站動物
+小豬落進終點站動物時 SHALL 依序：給 `gives` 狀態、電鰻感電、檢查吐回，最後才結算。
+結算使用該動物的 `pts` 與 `pocket_mult`（公式見 `ball-scoring`），不使用格子倍率；盤面上每隻海膽讓海區終點站的倍率再 +0.1。
+- `reentry`：同一顆球在同一種終點站被吐回的次數未達上限時 MUST NOT 結算，改為往上吐回（速度 1276 px/s，左右偏 0.22 rad 內）。
+- 蛤蜊吐回後成為珍珠豬，速度再 ×1.5，之後每次撞動物聲勢 +90。
+- 電鰻：帶濕透或黏液的小豬進站時，中心 1.5 設計格內每隻實體動物給聲勢 `pts × 2.4`、接力 +2；結算時接力 +6（`pocket_chain`）。
+- 鯨魚吐回的小豬下一次觸發海豚時接力 +3。
+- 海星（`pocket_copy`）：結算時生成 `1 + 合體層數` 隻援軍，從海星上方以 609 px/s 往上噴出，`splits + 1`，繼承球種、狀態、麻雀與鐵屑，不繼承已觸發紀錄。第 2 層分身 MUST NOT 生成援軍；沒有合體層數時，場上已滿也不生成；援軍數受場上 6 隻上限限制。
+
+#### Scenario: 吐回的次數與位置
+- **WHEN** 小豬進入會吐回的終點站
+- **THEN** 次數與位置如下，次數用完後照常結算
+
+| 動物 | 每球次數 | 吐回位置 |
+|---|---|---|
+| 蛤蜊 | 1 | 原 x、終點站上方 40 px |
+| 電鰻 | 1 | 盤面水平中央、陸區下半（y ≈ 813） |
+| 鯨魚 | 2 | 往中央靠 40%、天空區（y = 389） |
+
+#### Scenario: 海膽養肥鯨魚
+- **WHEN** 盤面上有 3 隻海膽，小豬第 3 次落進鯨魚
+- **THEN** 倍率為 `2.5 + 0.3 = 2.8`，加 260 點後結算
+
+#### Scenario: 合體巨豬進海星
+- **WHEN** 合體 2 層的小豬落進海星，場上沒有其他小豬
+- **THEN** 海星生成 3 隻援軍
+
+#### Scenario: 第 2 層合體小豬進海星
+- **WHEN** 第 2 層分身合體 2 層後落進海星
+- **THEN** 不生成援軍，照常結算
+
+### Requirement: 海豚導向
+帶魚腥的小豬觸發海豚時，若盤面上有沙丁魚群或老鷹，SHALL 改為朝最近的一個拋出：方向 × 1414 px/s 再加上 319 px/s 往上；都沒有時照一般躍起。
+
+#### Scenario: 導向沙丁魚群
+- **WHEN** 帶魚腥的小豬撞海豚，盤面上有一群沙丁魚
+- **THEN** 小豬朝沙丁魚群的方向飛出，而不是固定往上

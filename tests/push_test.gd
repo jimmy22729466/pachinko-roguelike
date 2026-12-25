@@ -6,7 +6,10 @@ extends Node
 #   rest_*   小豬靜置貼在零件正上方 → 以該級速度離開；slow_* 慢慢落下（15 px）一樣
 #   side_*   從側面慢慢碰上（無重力）→ 沿法線被推開
 #   fast_*   500 px 高落下 → 彈回高度跟 v4.84 一樣（80%／95%），推力沒有加進快撞
-#   flat_* / nest_*  平躺的長條、兩隻動物（或動物與側牆）之間：4 秒內離開、不沒收；RESCUE_OK 列的可以用到救援，其他一次都不行
+#   flat_* / nest_*  平躺的長條、兩隻動物（或動物與側牆）之間：4 秒內離開、不沒收，一次救援都不用
+#   trap_*   會卡住小豬、要靠救援的凹槽（TRAPS）：救援方向是隨機的，所以各跑 TRAP_N 次看比例——
+#            每次都要有結果（離開或沒收）、救援不超過 2 次、至少 TRAP_FREE 的比例離開。
+#            亂數每次重設種子；撞擊冷卻看真實時間，同一個種子的結果仍可能略有不同，所以不能只看一次
 #   again_*  連續撞同一個東西，第 2 次起不推；中間撞過牆、別的零件就恢復。分裂、接住、搬動、索引重用各一項
 #   rescue_* 卡住最多救援 2 次，再卡住就沒收
 # 動物效果先標成「已觸發」，只量推力本身。
@@ -15,7 +18,10 @@ const G = preload("res://scripts/v4/geom.gd")
 const DB = preload("res://scripts/v4/part_db.gd")
 const BDB = preload("res://scripts/v4/ball_db.gd")
 const GRAV := 980.0 * G.BALL_GRAVITY
-const RESCUE_OK := ["nest_sky"]   # 取消連續加大推力後，這個凹槽可能要靠救援才出得來
+# 麻雀（靠左牆）與孔雀之間的縫 42 px，比小豬（50 px）窄：正中央放下會卡約 2.9 秒才救援
+const TRAPS := {"trap_sky": [["sparrow", 1, 12], ["peacock", 5, 11]]}
+const TRAP_N := 24
+const TRAP_FREE := 0.6   # 實測 0.88～1.0（看用哪批種子）
 
 var game: Node2D = null
 var bm = null
@@ -191,10 +197,9 @@ func _ready() -> void:
 		_check("fast_" + String(row[0]), absf(h - float(row[1])) <= 0.02, "h=%.3f want=%.2f" % [h, float(row[1])])
 
 	# 平躺的長條、兩根鐵樁之間：4 秒內要離開，不靠救援
-	# nest_*：實際對局量到會來回跳的四種凹槽（[動物, 欄, 列]，W＝靠左牆那側）
+	# nest_*：實際對局量到會來回跳的凹槽（[動物, 欄, 列]，W＝靠左牆那側）
 	var nests := {
 		"nest_stone": [["stone", 12, 20], ["stone", 14, 20]],
-		"nest_sky": [["sparrow", 1, 12], ["peacock", 5, 11]],
 		"nest_land": [["hedgehog", 12, 20], ["armadillo", 14, 22]],
 		"nest_wall": [["armadillo", 3, 20]],
 		"nest_high": [["frog", 10, 24], ["frog", 15, 24]],
@@ -228,12 +233,48 @@ func _ready() -> void:
 			var gone: bool = not is_instance_valid(b4) or b4.position.y > c4.y + 60.0
 			_kill(b4)
 			var kept: bool = game.miss_total == miss0
-			var nmax: int = bm.MAX_NUDGE if RESCUE_OK.has(cs) else 0
-			_check("%s_%d" % [cs, int(dx)], gone and kept and int(o4["nudge"]) <= nmax, "沒收=%s %s" % [not kept, str(o4)])
+			_check("%s_%d" % [cs, int(dx)], gone and kept and int(o4["nudge"]) == 0, "沒收=%s %s" % [not kept, str(o4)])
+	await _test_traps()
 	await _test_again(lo)
 	await _test_rescue()
 	print("RESULT %s (%d fail)" % ["OK" if fails == 0 else "FAIL", fails])
 	get_tree().quit()
+
+
+func _test_traps() -> void:
+	for cs in TRAPS:
+		for dx in [0.0, 4.0]:
+			var free := 0
+			var lost := 0
+			var quick := 0
+			var nmax := 0
+			for k in TRAP_N:
+				board.reset()
+				var c := Vector2.ZERO
+				for q in TRAPS[cs]:
+					var i: int = board.place(String(q[0]), int(q[1]), int(q[2]), 0)
+					var qc: Vector2 = board.raw_center_of(board.parts[i])
+					c = Vector2(c.x + qc.x / float(TRAPS[cs].size()), qc.y)
+				await _settle_board()
+				seed(4850 + k)
+				var b: RigidBody2D = _ball(_touch(c.x + dx, c.y - 200.0))
+				var miss0: int = game.miss_total
+				# 三次卡住判定（各 3 秒）加上彈跳時間，超過就算沒有結果
+				for f in 20 * 120:
+					await get_tree().physics_frame
+					if not is_instance_valid(b) or bool(b.get_meta("settled")):
+						break
+					nmax = maxi(nmax, int(b.get_meta("nudge")))
+					if b.position.y > c.y + 60.0:
+						free += 1
+						if int(b.get_meta("nudge")) == 0:
+							quick += 1
+						break
+				if game.miss_total != miss0:
+					lost += 1
+				_kill(b)
+			_check("%s_%d" % [cs, int(dx)], free + lost == TRAP_N and nmax <= bm.MAX_NUDGE and free >= int(TRAP_N * TRAP_FREE),
+				"%d 次：離開 %d（不用救援 %d）、沒收 %d、最多救援 %d 次" % [TRAP_N, free, quick, lost, nmax])
 
 
 # 直接改位置：物理伺服器也要一起改，不然下一步會被蓋回去

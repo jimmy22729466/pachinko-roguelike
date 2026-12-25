@@ -78,20 +78,20 @@ const RELICS := {
 	# ---------- 普通 ----------
 	"feed_bucket": {
 		"name": "飼料桶", "rar": "common", "price": 55, "icon": "bucket", "color": Color("#c98b4a"),
-		"mods": {"pts_land": 2}, "pop": "+2", "schools": ["nail"],
-		"desc": "陸地夥伴被撞時，夥伴本身聲勢 +2。",
+		"mods": {"pts_land": 2}, "pop": "約 +5", "schools": ["nail"],
+		"desc": "陸地夥伴被撞時約 +5 聲勢。",
 		"line": "「扣扣藏起來的飼料，我全挖出來了。」",
 	},
 	"sunshade": {
 		"name": "拆下來的遮陽棚", "rar": "common", "price": 50, "icon": "awning", "color": Color("#8fd3ff"),
-		"mods": {"pts_sky": 3}, "pop": "+3", "schools": ["split", "mult"],
-		"desc": "天空夥伴被撞時，夥伴本身聲勢 +3。",
+		"mods": {"pts_sky": 3}, "pop": "約 +7", "schools": ["split", "mult"],
+		"desc": "天空夥伴被撞時約 +7 聲勢。",
 		"line": "「園長拆掉的遮陽棚，鳥兒拿來當彈床。」",
 	},
 	"fish_net": {
 		"name": "水族館撈網", "rar": "common", "price": 50, "icon": "net", "color": Color("#5b8fd8"),
-		"mods": {"pts_sea": 3}, "pop": "+3", "schools": [],
-		"desc": "海洋夥伴被撞時，夥伴本身聲勢 +3。",
+		"mods": {"pts_sea": 3}, "pop": "約 +7", "schools": [],
+		"desc": "海洋夥伴被撞時約 +7 聲勢。",
 		"line": "「撈過魚，現在撈小豬。」",
 	},
 	"opening_ribbon": {
@@ -166,8 +166,8 @@ const RELICS := {
 	},
 	"small_cage": {
 		"name": "拆下來的小籠子", "rar": "common", "price": 55, "icon": "cage", "color": Color("#8c96ad"),
-		"on": "flat", "eff": "thin_deck_pts", "min": 8, "val": 2.0, "pop": "+2", "schools": ["mult"],
-		"desc": "牌組 8 張以下時，夥伴被撞 +2 聲勢。",
+		"on": "flat", "eff": "thin_deck_pts", "min": 8, "val": 2.0, "pop": "約 +5", "schools": ["mult"],
+		"desc": "牌組 8 張以下時，夥伴被撞約 +5 聲勢。",
 		"line": "「籠子越小越氣，越氣越有力。」",
 	},
 	"last_ticket": {
@@ -185,7 +185,7 @@ const RELICS := {
 	"scar_badge": {
 		"name": "傷疤徽章", "rar": "common", "price": 45, "icon": "scar", "color": Color("#e86a6a"),
 		"on": "flat", "eff": "scar_pts", "val": 1.0, "cap": 4, "pop": "+傷疤", "schools": [],
-		"desc": "這場每有 1 隻小豬沒進終點站，之後夥伴被撞 +1 聲勢（最多 +4）。",
+		"desc": "這場每有 1 隻小豬沒進終點站，之後夥伴被撞約 +2 聲勢（最多約 +10）。",
 		"line": "「越挫越勇，疤痕就是勳章。」",
 	},
 	# ---------- 少見（v4.67） ----------
@@ -197,14 +197,14 @@ const RELICS := {
 	},
 	"herd_flag": {
 		"name": "草原旗幟", "rar": "uncommon", "price": 120, "icon": "flag", "color": Color("#7cc96a"),
-		"on": "flat", "eff": "herd_pts", "region": "land", "min": 5, "val": 4.0, "pop": "+4", "schools": ["nail"],
-		"desc": "機台上陸地夥伴 5 隻以上時，陸地夥伴被撞 +4 聲勢。",
+		"on": "flat", "eff": "herd_pts", "region": "land", "min": 5, "val": 4.0, "pop": "約 +10", "schools": ["nail"],
+		"desc": "機台上陸地夥伴 5 隻以上時，陸地夥伴被撞約 +10 聲勢。",
 		"line": "「插在草原區的抗爭旗，大家看到就來了。」",
 	},
 	"tri_ticket": {
 		"name": "三區聯票", "rar": "uncommon", "price": 120, "icon": "tri_ticket", "color": Color("#ffd166"),
-		"on": "flat", "eff": "herd_pts", "region": "any", "need": ["sky", "land", "sea"], "min": 1, "val": 3.0, "pop": "+3", "schools": [],
-		"desc": "機台上同時有天空、陸地、海洋夥伴時，所有夥伴被撞 +3 聲勢（終點站動物算海洋）。",
+		"on": "flat", "eff": "herd_pts", "region": "any", "need": ["sky", "land", "sea"], "min": 1, "val": 3.0, "pop": "約 +7", "schools": [],
+		"desc": "機台上同時有天空、陸地、海洋夥伴時，所有夥伴被撞約 +7 聲勢（終點站動物算海洋）。",
 		"line": "「一張票逛三區，現在三區一起上街。」",
 	},
 	"hoof_stamp": {
@@ -240,8 +240,8 @@ const RELICS := {
 	# ---------- 稀有（v4.67） ----------
 	"swivel_chair": {
 		"name": "園長的旋轉椅", "rar": "rare", "price": 250, "icon": "chair", "color": Color("#7b4bd8"),
-		"mods": {"mult_cap": 0.4, "mult_start": 0.3}, "pop": "倍率 +0.3", "schools": ["mult"],
-		"desc": "每隻小豬的起始倍率 +0.3，倍率上限 ×2.2 → ×2.6。",
+		"mods": {"mult_start": 0.3}, "pop": "倍率 +0.3", "schools": ["mult"],
+		"desc": "每隻小豬的起始倍率 +0.3。",
 		"line": "「從辦公室偷出來的，坐上去轉三圈就想當老大。」",
 	},
 	"family_photo": {

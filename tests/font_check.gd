@@ -20,6 +20,6 @@ func _ready() -> void:
 	for i in 4:
 		await get_tree().process_frame
 	await RenderingServer.frame_post_draw
-	vp.get_texture().get_image().save_png("C:/Users/User/Doubao/chats/2026-12-14/new-chat/pachinko-roguelike/shots/font_check.png")
+	vp.get_texture().get_image().save_png("res://shots/font_check.png")
 	print("saved font_check")
 	get_tree().quit()

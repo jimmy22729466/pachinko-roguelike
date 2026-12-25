@@ -1,7 +1,7 @@
 # 園方設施：關卡預設的減益零件（規劃）
 
 > 這份文件是**提案**，還沒實作。讀者是之後負責實作的 agent，以及要拍板數值的使用者。
-> 規則以 [CLAUDE.md](CLAUDE.md) 為準，故事用語以 [STORY.md](STORY.md) 為準。
+> 規則以 [AGENTS.md](AGENTS.md) 為準，故事用語以 [STORY.md](STORY.md) 為準。
 
 ---
 

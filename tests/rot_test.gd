@@ -3,7 +3,7 @@ extends Node2D
 # 自由旋轉截圖：把三角板／長條板擺成不同角度，確認 15 度旋轉的畫法與旋轉後邊界框
 #   godot --path <proj> res://tests/rot_test.tscn
 
-const OUT := "C:/Users/User/Doubao/chats/2026-12-14/new-chat/pachinko-roguelike/shots/"
+const OUT := "res://shots/"
 
 var vp: SubViewport
 var game: Node2D
