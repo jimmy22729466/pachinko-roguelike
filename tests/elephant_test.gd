@@ -48,7 +48,7 @@ func _ready() -> void:
 	_check("elephant_suck", bool(b.freeze) and b.has_meta("hold"), "freeze=%s hold=%s" % [b.freeze, b.has_meta("hold")])
 	_check("elephant_fire_state", int(p.get("fire_ms", 0)) > 0, "fire_ms=%s" % p.get("fire_ms"))
 	var hv: Vector2 = (b.get_meta("hold") as Dictionary)["vel"]
-	var want := Vector2(0, -1) * float(d["throw"]) * 1.25 * G.BALL_SPEED
+	var want := Vector2(0, -1) * float(d["throw"]) * 1.25 * G.BALL_SPEED * 0.93   # 撞上這一下升到第 1 級：推出力道 ×0.93（momentum.THROW）
 	_check("elephant_aim_up", hv.distance_to(want) < 1.0, "v=%s want=%s" % [hv, want])
 	var dur := float((b.get_meta("hold") as Dictionary)["dur"])
 	await _wait(dur + 0.3)

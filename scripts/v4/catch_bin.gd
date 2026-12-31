@@ -135,7 +135,7 @@ func divider_xs() -> Array:
 				continue
 			if host != null and host._part_lifted(i):
 				continue
-			zones.append(board.rect_of(p))
+			zones.append(board.raw_rect_of(p))
 	var xs: Array = []
 	for i in range(1, G.LAND_CELLS):
 		var sx := G.FX0 + float(i) * slot_w()

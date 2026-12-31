@@ -323,7 +323,7 @@ func _test_fan_wet() -> void:
 
 
 # 真的碰撞：離開再碰才算下一次、貼著（含抖動）只電一次、分裂的小豬也會被電、手套每次都擋聲勢
-# 每幀清掉 last_hit：冷卻看真實時間，headless 跑得快會把第二次撞擊吃掉，也會蓋住「貼著」的問題
+# 每幀清掉 last_hit：冷卻會把第二次撞擊吃掉，也會蓋住「貼著」的問題
 func _test_fence_contact() -> void:
 	_goto(1)
 	_clean_board()

@@ -13,6 +13,7 @@ extends Node2D
 
 const DB = preload("res://scripts/v4/part_db.gd")
 const G = preload("res://scripts/v4/geom.gd")
+const M = preload("res://scripts/v4/momentum.gd")
 const PG = preload("res://scripts/v4/part_geom.gd")
 const BDB = preload("res://scripts/v4/ball_db.gd")
 const RDB = preload("res://scripts/v4/relic_db.gd")
@@ -31,7 +32,15 @@ const PAD := 8.0
 const LOG_BOX := Rect2(48, 1132, 624, 164)          # 收合時，發射中的事件紀錄（算式條上面）
 const LOG_KEEP := 400
 const LOG_SHOW := 10
-const PAGES := [["shot", "投放"], ["board", "盤面"], ["level", "關卡"], ["relic", "道具"], ["info", "資訊"]]
+const PAGES := [["shot", "投放"], ["feel", "衝勁"], ["board", "盤面"], ["level", "關卡"], ["relic", "道具"], ["info", "資訊"]]
+const PAGE_W := 82.0                                # 分頁鈕間距（六頁）
+const INFO_BOX := Rect2(48, 1098, 300, 28)          # 小豬數據開著時，飛行中的速率與停頓（事件紀錄上面）
+# 衝勁頁：可以鎖的速率，以及可以加減的項目 [覆寫鍵, 名稱, 每按一下, 最小, 最大]
+const RATE_LOCKS := [0.85, 1.0, 1.15, 1.25, 1.4]
+const TUNE := [["rate_min", "基礎速率", 0.05, 0.5, 2.0], ["rate_max", "最高速率", 0.05, 0.5, 2.0],
+	["height0", "0 級彈回", 0.02, 0.30, 0.98], ["height4", "4 級彈回", 0.02, 0.30, 0.98]]
+const LEVEL_MULS := [0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0]
+const PUSH_MULS := [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 const SPEEDS := [0.25, 0.5, 1.0, 2.0]
 const DIRS := [["still", "靜止", Vector2.ZERO], ["down", "往下", Vector2.DOWN],
 	["left", "往左", Vector2.LEFT], ["right", "往右", Vector2.RIGHT]]
@@ -58,10 +67,8 @@ var last := {}                      # 上一投（給「再投一次」）
 var speed := 1.0
 var paused := false
 var step_req := 0
-var ticks0 := 120
 var running := true                 # 物理目前有沒有在跑（只在切換時改，不蓋掉別人的設定）
-var steps := 0                      # 測試關開啟後的物理步數（取代系統時鐘，暫停與慢動作才不會走樣）
-var shot_step := 0
+var shot_step := 0                  # 這一投（固定種子時）或開啟測試關以來的物理步數，事件紀錄的秒數用
 # 盤面
 var no_pegs := false
 var peg_salt := 0
@@ -121,11 +128,7 @@ func set_on(v: bool) -> void:
 
 func enable() -> void:
 	disable()
-	ticks0 = Engine.physics_ticks_per_second
-	steps = 0
 	shot_step = 0
-	game.balls.test_step = 0
-	game.board.test_ms = 0.0
 	set_on(true)
 
 
@@ -133,11 +136,9 @@ func enable() -> void:
 func disable() -> void:
 	if on:
 		_set_running(true)
-		Engine.physics_ticks_per_second = ticks0
 		game.time_base = 1.0
-		Engine.time_scale = 1.0
-		game.balls.test_step = -1
-		game.board.test_ms = -1.0
+		game._reset_time()
+		M.clear_ov()
 		if seed_used:
 			randomize()   # 正常遊戲不可以接著固定種子往下抽
 	open = false
@@ -177,21 +178,15 @@ func _exit_tree() -> void:
 # =====================================================================
 # 時間：暫停、單步、倍速
 #   倍速同時改 time_scale 與每秒物理步數，每一步的長度不變，路線跟 1× 完全一樣。
-#   頓幀與微子彈時間乘在 game.time_base 上，結束時回到目前倍速。
+#   這裡只登記 game.time_base；接力速率、頓幀與微子彈時間由 game 的時間控制器相乘。
 # =====================================================================
 func _physics_process(_delta: float) -> void:
 	if paused and step_req <= 0:
 		_set_running(false)
 		return
 	step_req = maxi(0, step_req - 1)
-	# 撿代幣平常跟著畫面幀跑；固定種子時改在每個物理步先撿，順序才固定
-	if seeded and game.state == "flying":
-		game._collect_coins()
 	_log_rest()
-	steps += 1
 	shot_step += 1
-	game.balls.test_step = steps
-	game.board.test_ms = float(shot_step) * 1000.0 / float(ticks0)
 
 
 func _set_running(v: bool) -> void:
@@ -205,11 +200,9 @@ func _set_running(v: bool) -> void:
 
 
 func set_speed(v: float) -> void:
-	# 頓幀進行中也照比例換，不會提早結束
-	Engine.time_scale = Engine.time_scale / speed * v
 	speed = v
 	game.time_base = v
-	Engine.physics_ticks_per_second = roundi(float(ticks0) * v)
+	game._apply_time()
 
 
 func set_paused(v: bool) -> void:
@@ -238,7 +231,7 @@ func before_shot() -> void:
 	seed(seed_val)
 	seed_used = true
 	shot_step = 0
-	game.board.test_ms = 0.0
+	game.board.step_n = 0   # 擺動的零件從同一個相位開始
 	_fresh_space()
 
 
@@ -348,11 +341,9 @@ func calm() -> void:
 	game.balls.clear_all()
 	game.balls.end_flight()
 	game.score.begin_shot()
-	game.hit_stop_until = 0
-	if not game.slowmo_on:
-		Engine.time_scale = game.time_base
 	game.state = "build"
 	game.state_t = 0.0
+	game._reset_time()
 	# 鏡頭馬上縮回原尺寸：接著可能直接切到補給站，不能還是放大的
 	game.cam_zoom = 1.0
 	game.cam_focus = Vector2(G.VIEW_W, G.VIEW_H) * 0.5
@@ -602,7 +593,7 @@ func _rebase() -> void:
 
 
 func _log(s: String) -> void:
-	log_lines.append("%.2f秒 %s" % [float(shot_step) / float(ticks0), s])
+	log_lines.append("%.2f秒 %s" % [float(shot_step) * M.STEP, s])
 	while log_lines.size() > LOG_KEEP:
 		log_lines.pop_front()
 
@@ -779,6 +770,14 @@ func act(id: String) -> void:
 				calm()
 				new_ball()
 				_say("小豬收回，這一投不算")
+		"rate": _lock("rate_lock", float(arg), "接力速率鎖在 ×%.2f" % float(arg), "接力速率照接力變化")
+		"level": _lock("level_lock", float(arg), "每隻小豬都當第 %s 級" % arg, "聲勢級照累積聲勢算")
+		"tune": tune(arg, 1 if id.ends_with("+") else -1)
+		"mul": step_level_mul(1 if arg == "+" else -1)
+		"push": step_push_mul(1 if arg == "+" else -1)
+		"feel0":
+			M.clear_ov()
+			_say("衝勁全部回到正式數值")
 		"pause": set_paused(not paused)
 		"step": step_once()
 		"speed": set_speed(float(arg))
@@ -816,6 +815,61 @@ func act(id: String) -> void:
 	game.queue_redraw()
 
 
+# =====================================================================
+# 衝勁：全部寫進 momentum.gd 的覆寫層，關掉測試關就清掉
+# =====================================================================
+# v < 0＝不鎖
+func _lock(k: String, v: float, on_text: String, off_text: String) -> void:
+	if v < 0.0:
+		M.unset_ov(k)
+		_say(off_text)
+	else:
+		M.set_ov(k, v)
+		_say(on_text)
+
+
+# 加減一格；低的那頭不會超過高的那頭。調回正式數值就算沒有覆寫
+func tune(k: String, dir: int) -> void:
+	for e in TUNE:
+		if String(e[0]) != k:
+			continue
+		var lo := float(e[3])
+		var hi := float(e[4])
+		match k:
+			"rate_min": hi = M.ov("rate_max")
+			"rate_max": lo = M.ov("rate_min")
+			"height0": hi = M.ov("height4")
+			"height4": lo = M.ov("height0")
+		_set_or_clear(k, clampf(snappedf(M.ov(k) + float(e[2]) * float(dir), 0.01), lo, hi))
+
+
+func step_level_mul(dir: int) -> void:
+	var i := 0
+	for k in LEVEL_MULS.size():
+		if is_equal_approx(float(LEVEL_MULS[k]), M.ov("level_mul")):
+			i = k
+	_set_or_clear("level_mul", float(LEVEL_MULS[clampi(i + dir, 0, LEVEL_MULS.size() - 1)]))
+	var at: Array = []
+	for k in range(1, M.LEVELS):
+		at.append(str(roundi(float(M.LEVEL_AT[k]) * M.ov("level_mul"))))
+	_say("第 1～4 級門檻：聲勢 %s" % String("／").join(at))
+
+
+func step_push_mul(dir: int) -> void:
+	var i := 0
+	for k in PUSH_MULS.size():
+		if is_equal_approx(float(PUSH_MULS[k]), M.ov("push_mul")):
+			i = k
+	_set_or_clear("push_mul", float(PUSH_MULS[clampi(i + dir, 0, PUSH_MULS.size() - 1)]))
+	_say("最低彈開速度：0 級 %d、4 級 %d" % [roundi(M.push(0.7, 0)), roundi(M.push(0.7, 4))])
+
+
+func _set_or_clear(k: String, v: float) -> void:
+	M.unset_ov(k)
+	if not is_equal_approx(v, M.ov(k)):
+		M.set_ov(k, v)
+
+
 # 盤面操作在補給站與戰利品畫面沒有意義（看不到盤面）
 func _in_field(f: Callable) -> void:
 	if String(game.state) in ["shop", "loot"]:
@@ -842,13 +896,14 @@ func _cell(row: int, col: int, cols: int, span: int = 1) -> Rect2:
 func items() -> Array:
 	var out: Array = []
 	for i in PAGES.size():
-		out.append({"id": "page:" + String(PAGES[i][0]), "r": Rect2(PAD + float(i) * 98.0, HEAD_Y, 92, ROW_H),
+		out.append({"id": "page:" + String(PAGES[i][0]), "r": Rect2(PAD + float(i) * PAGE_W, HEAD_Y, PAGE_W - GAP, ROW_H),
 			"t": String(PAGES[i][1]), "on": page == String(PAGES[i][0])})
 	if page == "relic":
 		out.append({"id": "norelic", "r": Rect2(498, HEAD_Y, 106, ROW_H), "t": "全部清除", "off": game.relics.is_empty()})
 	out.append({"id": "open", "r": Rect2(612, HEAD_Y, 100, ROW_H), "t": "收合", "k": "T"})
 	match page:
 		"shot": _items_shot(out)
+		"feel": _items_feel(out)
 		"board": _items_board(out)
 		"level": _items_level(out)
 		"relic": _items_relic(out)
@@ -878,6 +933,40 @@ func _items_shot(out: Array) -> void:
 	for i in SPEEDS.size():
 		out.append({"id": "speed:%s" % str(SPEEDS[i]), "r": _cell(4, 4 + i, 8), "t": "×%s" % str(SPEEDS[i]).trim_suffix(".0"),
 			"k": "-" if i == 0 else ("=" if i == SPEEDS.size() - 1 else ""), "on": is_equal_approx(speed, float(SPEEDS[i]))})
+
+
+# lab＝只是文字，不能按
+func _items_feel(out: Array) -> void:
+	if seeded:
+		# 固定種子時不觸發停頓與模糊：直接在這裡給一顆關掉的按鈕
+		out.append({"id": "seed", "r": Rect2(502, HEAD_Y, 104, ROW_H), "t": "關種子才會停頓", "on": true})
+	out.append({"id": "l:rate", "r": _cell(0, 0, 7), "t": "鎖定速率", "lab": true, "off": true})
+	out.append({"id": "rate:-1", "r": _cell(0, 1, 7), "t": "照接力", "on": not M.has_ov("rate_lock")})
+	for i in RATE_LOCKS.size():
+		var v := float(RATE_LOCKS[i])
+		out.append({"id": "rate:%.2f" % v, "r": _cell(0, 2 + i, 7), "t": "×%.2f" % v,
+			"on": M.has_ov("rate_lock") and is_equal_approx(M.ov("rate_lock"), v)})
+	out.append({"id": "l:level", "r": _cell(1, 0, 7), "t": "鎖定級數", "lab": true, "off": true})
+	out.append({"id": "level:-1", "r": _cell(1, 1, 7), "t": "照聲勢", "on": not M.has_ov("level_lock")})
+	for i in M.LEVELS:
+		out.append({"id": "level:%d" % i, "r": _cell(1, 2 + i, 7), "t": "%d 級" % i,
+			"on": M.has_ov("level_lock") and int(M.ov("level_lock")) == i})
+	for i in TUNE.size():
+		var k := String(TUNE[i][0])
+		var pct := k.begins_with("height")
+		_tuner(out, 2 + i / 2, (i % 2) * 4, "tune:" + k, String(TUNE[i][1]),
+			"%d%%" % roundi(M.ov(k) * 100.0) if pct else "×%.2f" % M.ov(k), M.has_ov(k))
+	_tuner(out, 4, 0, "mul", "門檻", "×%s" % str(M.ov("level_mul")).trim_suffix(".0"), M.has_ov("level_mul"), 12)
+	_tuner(out, 4, 4, "push", "彈開", "×%s" % str(M.ov("push_mul")).trim_suffix(".0"), M.has_ov("push_mul"), 12)
+	out.append({"id": "again", "r": _cell(4, 8, 12, 2), "t": "再投一次", "k": "F", "off": game.state != "build"})
+	out.append({"id": "feel0", "r": _cell(4, 10, 12, 2), "t": "全部還原", "off": not M.has_ov()})
+
+
+# 名稱與目前值｜－｜＋，佔 cols 欄裡的 4 欄
+func _tuner(out: Array, row: int, col: int, id: String, label: String, val: String, changed: bool, cols: int = 8) -> void:
+	out.append({"id": "l:" + id, "r": _cell(row, col, cols, 2), "t": "%s %s" % [label, val], "lab": true, "off": true, "on": changed})
+	out.append({"id": id + ":-", "r": _cell(row, col + 2, cols), "t": "－"})
+	out.append({"id": id + ":+", "r": _cell(row, col + 3, cols), "t": "＋"})
 
 
 func _items_board(out: Array) -> void:
@@ -946,6 +1035,8 @@ func paint_panel(ci: CanvasItem) -> void:
 	if not shown():
 		return
 	var font: Font = game._get_ui_font()
+	if show_data and String(game.state) == "flying":
+		_paint_momentum(ci, font)
 	if not open:
 		var hov: bool = game.hover_btn == "tt:open"
 		_face(ci, TAB_BTN, COMIC.SKY, hov)
@@ -971,6 +1062,17 @@ func paint_panel(ci: CanvasItem) -> void:
 			_paint_info(ci, font)
 
 
+# 飛行中的速率與本投停頓：貼在畫面上，不跟著鏡頭跑
+func _paint_momentum(ci: CanvasItem, font: Font) -> void:
+	ci.draw_rect(INFO_BOX, Color(0.09, 0.08, 0.17, 0.86), true)
+	ci.draw_rect(INFO_BOX, COMIC.INK, false, 3.0)
+	COMIC.text(ci, font, INFO_BOX.position + Vector2(10, 20), momentum_text(), 15, COMIC.CREAM, 0.0)
+
+
+func momentum_text() -> String:
+	return "速率 ×%.2f　停頓 %.2f／%.1f 秒" % [game.time_rate, game.stop_used, M.STOP_SHOT_MAX]
+
+
 func _hint(ci: CanvasItem, font: Font, s: String) -> void:
 	COMIC.ctext(ci, font, PANEL.get_center().x, ROW_Y + 4.0 * (ROW_H + GAP) + 26.0, s, 14, COMIC.SILVER, 0.0)
 
@@ -986,6 +1088,8 @@ func _paint_badges(ci: CanvasItem, font: Font, at: Vector2) -> void:
 		tags.append("投豬")
 	elif tap_mode == "haz":
 		tags.append("設施")
+	if M.has_ov():
+		tags.append("衝勁")
 	if seeded:
 		tags.append("種子")
 	for i in tags.size():
@@ -1005,6 +1109,11 @@ func _face(ci: CanvasItem, r: Rect2, fill: Color, hov: bool) -> void:
 # 青色＝選取中（可以再按一下關掉），奶油色＝可按，灰＝現在不能按
 func _paint_btn(ci: CanvasItem, font: Font, it: Dictionary) -> void:
 	var r: Rect2 = it["r"]
+	if bool(it.get("lab", false)):
+		# 改過的數值用黃字
+		COMIC.ctext(ci, font, r.get_center().x, r.get_center().y + 6.0, String(it["t"]),
+			game._fit_fs(font, String(it["t"]), r.size.x - 4.0, 17, 10), COMIC.YEL if bool(it.get("on", false)) else COMIC.CREAM, 0.0)
+		return
 	var off := bool(it.get("off", false))
 	var hov: bool = not off and game.hover_btn == "tt:" + String(it["id"])
 	_face(ci, r, Color("#8f86ad") if off else (COMIC.SKY if bool(it.get("on", false)) else COMIC.CREAM), hov)
@@ -1115,9 +1224,21 @@ func _shape_pts(sh: Shape2D) -> PackedVector2Array:
 	return out
 
 
+# 升級看的是「累積撞擊聲勢」，不是上一行含倍率的聲勢
+func level_text(b: RigidBody2D) -> String:
+	var lv: int = game.balls.ball_level(b)
+	var s := "第 %d 級　累積 %d" % [lv, roundi(float(b.get_meta("raw", 0.0)))]
+	if M.has_ov("level_lock"):
+		return s + "（鎖定）"
+	if lv < M.LEVELS - 1:
+		s += "／%d" % roundi(float(M.LEVEL_AT[lv + 1]) * M.ov("level_mul"))
+	return s
+
+
 func _draw_ball_data(font: Font, b: RigidBody2D) -> void:
 	var lines: Array = ["速度 %d　重力 %.2f" % [roundi(b.linear_velocity.length()), b.gravity_scale],
-		"聲勢 %d　接力 %d" % [roundi(game.balls.ball_value(b)), game.score.relay()]]
+		"聲勢 %d　接力 %d" % [roundi(game.balls.ball_value(b)), game.score.relay()],
+		level_text(b)]
 	var st: Array = []
 	for k in STATES.list_of(b):
 		st.append("%s %.1f秒" % [String(STATES.NAME[k]), float(b.get_meta("st")[k])])

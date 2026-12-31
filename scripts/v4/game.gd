@@ -20,8 +20,10 @@ const ART = preload("res://scripts/v4/animal_art.gd")
 const PIG = preload("res://scripts/v4/pig_art.gd")
 const HAZ = preload("res://scripts/v4/hazard_art.gd")
 const RDB = preload("res://scripts/v4/relic_db.gd")
+const M = preload("res://scripts/v4/momentum.gd")   # 衝勁數值表（接力速率、聲勢級、回饋）
 const RART = preload("res://scripts/v4/relic_art.gd")
 const TestTools = preload("res://scripts/v4/test_tools.gd")
+const ImpactFx = preload("res://scripts/v4/impact_fx.gd")   # 第 4 級重擊的模糊與衝擊線
 const ZooScript = preload("res://scripts/v4/zoo_ui.gd")     # v6.8 活體動物園背包（純展示）
 const ZART = preload("res://scripts/v4/zoo_art.gd")         # v6.9 候選動物也用同一套肖像＋活體節奏
 const CatchBin = preload("res://scripts/v4/catch_bin.gd")    # v7.0 底部集球槽（純展示）
@@ -182,8 +184,9 @@ const CDX_WHEEL := 130.0     # 滾輪一格捲多少
 const POWER_STEPS := 10
 const SHAKE_FIRE := 1.2
 const SHAKE_HIT := 2.0
-const SHAKE_BIG := 3.6
-const SHAKE_CAP := 6.5
+const SHAKE_BIG := 3.6         # 過關、突破、進站蓋章這類一投一次的大事
+const SHAKE_EVT := 1.7         # 飛行中常發的動物效果：壓在第 2 級撞擊以下，不蓋過重擊
+const SHAKE_CAP := 8.0
 const SHAKE_DECAY := 13.0
 const FX_MAX := 420
 
@@ -200,7 +203,21 @@ const SLIDE_T := 0.26
 var slides: Array = []  # {idx, vec, t0, dur}
 # v5.0 微子彈時間：跨物種反應的時間戳與狀態
 var react_times: Array = []
-var slowmo_on := false
+# 時間控制器登記中的效果 {名稱: {mul 倍率, left 剩餘真實秒數}}，見 time_fx_add()
+var time_fx := {}
+var time_rate := 1.0            # 目前的接力速率（飛行中跟著有效接力漸變；離開飛行一律 1.0）
+var slowmo_on: bool:
+	get:
+		return time_fx.has("slowmo")
+# 重擊停頓的限額（真實秒數，見 _hit_stop）
+var fx_clock := 0.0             # 打擊演出的時鐘：累計真實秒數，測試關暫停時停住（單步走一步算一步）
+var stop_used := 0.0            # 這一投已經停了多久
+var stop_at := -99.0            # 上一次停頓從什麼時候開始
+var stop_len := 0.0             # 那一次給了多久
+var stop_step := -1             # 那一次是第幾個物理步（同一步的重擊算同一次）
+var _fx_step := 0
+var impact_fx: Node2D = null
+var fx_rng := RandomNumberGenerator.new()   # 跟著畫面幀抽的特效亂數：不碰全域亂數，飛行中的規則亂數才不受幀率影響
 var overlay: Node2D = null
 var tally_layer: Node2D = null      # v7.4 結算面板專用圖層（球的上方）
 var fx_layer: FxLayer = null
@@ -214,7 +231,7 @@ var state := "select"
 # v5.1 隱藏測試關（F2 開關）：無限發射次數、無限派遣點、全部動物自由擺
 var test_mode := false
 var tools: Node2D = null        # 測試工具面板（test_tools.gd）：第一次開測試關才建立，關著時不起作用
-var time_base := 1.0            # 平常的時間倍率：頓幀與微子彈時間乘在它上面、結束回到它（只有測試工具會改）
+var time_base := 1.0            # 測試關的倍速，乘在接力速率與時間效果上（只有測試工具會改，改完呼叫 _apply_time）
 var school := "nail"
 var level := 1
 var level_score := 0.0
@@ -547,9 +564,6 @@ var prologue_seen := false
 var racc_line := ""             # 浣熊阿撿現在說的話
 var racc_t := 0.0               # 阿撿說話後嘴巴動的秒數
 var hover_codex := -1           # 游標下的陣線名冊卡片索引
-# 擊中頓幀：把時間放慢 50～80 毫秒，打擊感更重
-const HIT_STOP_SCALE := 0.30
-var hit_stop_until := 0
 # v7.0 集球槽＋序列回放（純展示層：不碰物理、不改分數公式）
 var catch_bin: Node2D = null
 # 小豬進站時只收進這裡（一隻一筆），全部離場後才開播。欄位見 _queue_tally()
@@ -618,6 +632,9 @@ func _ready() -> void:
 	add_child(catch_bin)
 	fx_layer = FxLayer.new()
 	add_child(fx_layer)
+	impact_fx = ImpactFx.new()        # 蓋在盤面、小豬、特效上面，HUD 與算式條下面
+	impact_fx.host = self
+	add_child(impact_fx)
 	tally_layer = TallyLayer.new()
 	tally_layer.host = self
 	tally_layer.z_index = 900          # 壓在球、拖尾、浮字之上
@@ -643,9 +660,89 @@ func _ready() -> void:
 	queue_redraw()
 
 
-# 頓幀或微子彈時間途中關閉場景：時間倍率是引擎全域的，要還回去（測試工具在自己的 _exit_tree 還原倍速）
+# 飛行、頓幀或微子彈時間途中關閉場景：時間倍率與物理步數是引擎全域的，要還回去
 func _exit_tree() -> void:
-	Engine.time_scale = 1.0
+	time_base = 1.0
+	_reset_time()
+
+
+# =====================================================================
+# 時間控制器：全專案只有 _apply_time() 寫 Engine.time_scale 與每秒物理步數
+#
+#   倍率 ＝ 測試倍速 time_base × 接力速率 time_rate × 時間效果（同時有好幾個就取最小的）
+#   步數 ＝ 120 × 倍率，取整數後反算 time_scale → 每一步恆為 1/120 遊戲秒，快慢不改球路。
+#   停頓、慢動作只要 time_fx_add(名稱, 倍率, 真實秒數) 登記，時間到自動移除並回到當時的速率。
+#   效果的計時、速率漸變都用真實秒數（real_delta）。
+# =====================================================================
+var _scale_was := 1.0        # 這一輪主迴圈開始時的 time_scale：中途改過的話，這一輪的 delta 還是照舊的算
+var _scale_frame := -1
+var _dt_last := 1.0 / 60.0   # 最近一次可信的真實幀長
+var _dt_hold := 0            # 倍率大幅改變後，引擎給的 delta 有一兩幀會偏掉（步長變了要重新對齊）：這幾幀改用 _dt_last
+
+
+# 登記一個時間效果；同名再登記＝倍率換新、剩餘時間取較長的
+func time_fx_add(key: String, mul: float, sec: float) -> void:
+	var left := maxf(sec, float((time_fx.get(key, {}) as Dictionary).get("left", 0.0)))
+	time_fx[key] = {"mul": mul, "left": left}
+	_apply_time()
+
+
+func time_fx_end(key: String) -> void:
+	if time_fx.erase(key):
+		_apply_time()
+
+
+# 把 _process 拿到的 delta 換成真實秒數
+func real_delta(delta: float) -> float:
+	var ts := _scale_was if _scale_frame == Engine.get_process_frames() else Engine.time_scale
+	return maxf(0.0, delta) / maxf(0.001, ts)
+
+
+# 回到 ×1.00、沒有任何效果（開新局、清場、關閉場景）；測試倍速留著
+func _reset_time() -> void:
+	time_fx.clear()
+	time_rate = 1.0
+	_reset_stop()
+	_apply_time()
+
+
+# 每個畫面幀一次：效果倒數、接力速率漸變，再寫進引擎
+func _tick_time(real_dt: float) -> void:
+	if time_fx.has("stop"):
+		stop_used += maxf(0.0, real_dt - maxf(0.0, real_dt - float(time_fx["stop"]["left"])))
+	for key in time_fx.keys():
+		var e: Dictionary = time_fx[key]
+		e["left"] = float(e["left"]) - real_dt
+		if float(e["left"]) <= 0.0 or (key == "stop" and state != "flying"):
+			time_fx.erase(key)
+	time_rate = M.ease_rate(time_rate, M.rate(float(score.relay())), real_dt) if state == "flying" else 1.0
+	_apply_time(real_dt)
+
+
+func _apply_time(frame_dt := 0.0) -> void:
+	var mul := 1.0
+	for e in time_fx.values():
+		mul = minf(mul, float(e["mul"]))
+	var full := float(M.STEPS) * time_base * time_rate * mul
+	var ticks := maxi(1, roundi(full))
+	# 停頓或慢動作剛結束：引擎還欠著不到一步的時間，步數一下子變多會在一幀內連跑好幾步（小豬瞬移）。
+	# 先用一幀把欠的時間消化掉（那一幀只跑平常的步數），下一幀再回到全速
+	if frame_dt > 0.0 and ticks > Engine.physics_ticks_per_second:
+		var owed := Engine.get_physics_interpolation_fraction() / float(Engine.physics_ticks_per_second)
+		var want := maxf(1.0, ceilf(frame_dt * float(ticks)))
+		if (owed + frame_dt) * float(ticks) > want + 1.0:
+			ticks = maxi(Engine.physics_ticks_per_second, ceili(want / (owed + frame_dt)))
+	var ts := float(ticks) / float(M.STEPS)
+	if ticks == Engine.physics_ticks_per_second and ts == Engine.time_scale:
+		return
+	if _scale_frame != Engine.get_process_frames():
+		_scale_frame = Engine.get_process_frames()
+		_scale_was = Engine.time_scale
+	var was := Engine.physics_ticks_per_second
+	if ticks * 2 > was * 3 or was * 2 > ticks * 3:
+		_dt_hold = 2
+	Engine.physics_ticks_per_second = ticks
+	Engine.time_scale = ts
 
 
 # =====================================================================
@@ -663,13 +760,9 @@ func _note_reaction() -> void:
 
 
 func _slowmo() -> void:
-	slowmo_on = true
-	Engine.time_scale = 0.2 * time_base
+	time_fx_add("slowmo", M.SLOWMO_MUL, M.SLOWMO_SEC)
 	if overlay != null:
 		_add_float(Vector2(G.VIEW_W * 0.5, G.FY0 + 300.0), "連鎖反應！", Color("#ffe066"), 26)
-	await get_tree().create_timer(0.3, true, false, true).timeout
-	Engine.time_scale = time_base
-	slowmo_on = false
 
 
 # =====================================================================
@@ -682,7 +775,7 @@ var test_page := 0
 var _test_pool_cache: Array = []
 
 
-# 固定種子時不放慢時間：頓幀與微子彈時間照真實時間計，會讓同樣的投法跑出不同路線
+# 固定種子：不觸發頓幀與微子彈時間（接力速率照常，不影響球路）
 func _time_locked() -> bool:
 	return test_mode and tools.seeded
 
@@ -772,9 +865,10 @@ func start_run(school_id: String) -> void:
 	_reset_tally()
 	scramble_fx.clear()
 	slides.clear()
-	# v5.0 微子彈時間：開新局一定把時間縮放歸零，免得慢動作卡住整局
-	Engine.time_scale = time_base
-	slowmo_on = false
+	# 開新局一定把接力速率、頓幀與慢動作歸零，免得卡住整局；一般遊戲不吃測試關的衝勁覆寫
+	_reset_time()
+	if not test_mode:
+		M.clear_ov()
 	react_times.clear()
 	# 上一局殘留的手牌要丟掉，不然 _refill_hand 會把它們塞進新派系的棄牌區（v4.53 修正）
 	hand.clear()
@@ -1446,6 +1540,9 @@ func _spawn_shot(pos: Vector2, vel: Vector2, power := 1.0) -> RigidBody2D:
 	var ball: RigidBody2D = balls.spawn(pos, vel, BDB.tint(btype), 0, {}, btype)
 	state = "flying"
 	state_t = 0.0
+	_reset_stop()
+	time_rate = M.rate(float(score.relay()))   # 新的一投從起步速率開始
+	_apply_time()
 	pull_drag = false
 	_add_shake(SHAKE_FIRE * (0.45 + 0.55 * power))
 	_relic_pulse_mod("combo_start")
@@ -2364,7 +2461,21 @@ func _process(delta: float) -> void:
 	# v7.4：結算面板在自己那層，跟著主畫面一起重畫
 	if tally_layer != null and (state == "tally" or tally_intro > 0.002 or tally_dim > 0.002):
 		tally_layer.queue_redraw()
-	var real_dt := delta / maxf(0.01, Engine.time_scale)   # 演出照真實秒數走，不受頓幀殘留影響
+	var real_dt := real_delta(delta)   # 演出照真實秒數走，不受接力速率與頓幀影響
+	if _dt_hold > 0:
+		_dt_hold -= 1
+		real_dt = _dt_last
+	else:
+		_dt_last = real_dt
+	# 介面、鏡頭、浮字、特效：不跟接力速率變快，但頓幀、慢動作與測試倍速照樣放慢
+	delta = maxf(0.0, delta) / time_rate
+	# 測試關暫停時打擊演出停在當下，單步幾步就走幾步
+	var fx_dt := real_dt
+	if test_mode and tools.paused and state == "flying":
+		fx_dt = float(balls.step_n - _fx_step) * M.STEP
+	_fx_step = balls.step_n
+	fx_clock += fx_dt
+	_tick_time(fx_dt)
 	tally_beam_t = maxf(0.0, tally_beam_t - real_dt)
 	_tick_miss(real_dt)
 	if state == "tally":
@@ -2391,11 +2502,10 @@ func _process(delta: float) -> void:
 		overlay.queue_redraw()
 		return
 	state_t += delta
-	_update_hit_stop()
 	_update_knockback(delta)
 	_update_slides(delta)
 	_update_cam(delta)
-	_update_shake(delta)
+	_update_shake(real_dt)
 	_update_fx(delta)
 	_update_floaters(delta)
 	_update_relic_fx(delta)
@@ -2412,6 +2522,7 @@ func _process(delta: float) -> void:
 		rot_rep = 0.045
 	# v6.9.1：擺放預覽的動物自己走到指標那裡（只是畫面上走，放手仍落在 drag_pos）
 	_tick_ghost_walk(delta)	# 保險：任何時候回到擺盤卻沒手牌，就從抽牌堆／棄牌堆補滿，不會卡住空手
+	_tick_struggle(real_dt)
 	_tick_hand_walk(delta)	# v6.9.3：手牌台上的動物沿著檯面走來走去
 	_refresh_hover()
 	if state == "build" and hand.is_empty() and deck != null and deck.total_cards() > 0 \
@@ -2425,12 +2536,11 @@ func _process(delta: float) -> void:
 				if aim_t >= 0.22:
 					_launch(1.0)
 		"flying":
-			if not _time_locked():   # 固定種子時由測試工具在物理步裡撿
-				_collect_coins()
 			if balls.alive_count() == 0:
 				state = "settle"
 				state_t = 0.0
 				balls.end_flight()
+				_tick_time(0.0)   # 離開飛行：速率馬上回到 ×1.00
 		"settle":
 			_collect_coins()
 			if balls.alive_count() > 0:
@@ -2451,10 +2561,16 @@ func _process(delta: float) -> void:
 			layer.queue_redraw()
 
 
-func _update_special(delta: float) -> void:
-	# 彩帶／火痕：用掉或超時就淡出移除
+# 每個物理步由 ball_mgr 呼叫一次：會影響計分、又跟時間有關的事在這裡做，速率與畫面幀率才不會改變結果
+func on_rule_step(delta: float) -> void:
+	if state == "flying":
+		_collect_coins()
+	# 彩帶／火痕：用掉或超時就移除
 	_decay_marks(confetti_marks, delta)
 	_decay_marks(ember_marks, delta)
+
+
+func _update_special(delta: float) -> void:
 	# 蜘蛛絲殘影
 	var j := web_shots.size() - 1
 	while j >= 0:
@@ -2540,20 +2656,299 @@ func _update_shake(delta: float) -> void:
 			cos(shake_phase * 1.77) * shake_amp * 0.82)
 
 
-func _hit_stop(sec: float) -> void:
-	if state != "flying" or _time_locked():
-		return
-	var until := Time.get_ticks_msec() + int(sec * 1000.0)
-	hit_stop_until = maxi(hit_stop_until, until)
-	Engine.time_scale = HIT_STOP_SCALE * time_base
+# 重擊停頓（sec＝真實秒數）。回傳這一下真的停多久，0＝沒停。
+# 限額：慢動作進行中不另外停；兩次開始至少隔 STOP_GAP；每投合計不超過 STOP_SHOT_MAX；同一個物理步的重擊算同一次，取較長的
+func _hit_stop(sec: float) -> float:
+	if state != "flying" or _time_locked() or slowmo_on or sec <= 0.0:
+		return 0.0
+	var room := stop_used + sec + _dt_last <= M.STOP_SHOT_MAX   # 停頓以畫面幀結束，最多會多停一幀
+	if stop_step == balls.step_n and time_fx.has("stop"):
+		if sec <= stop_len or not room:
+			return stop_len
+	elif fx_clock - stop_at < M.STOP_GAP or not room:
+		return 0.0
+	else:
+		stop_at = fx_clock
+	stop_step = balls.step_n
+	stop_len = sec
+	time_fx_add("stop", M.STOP_MUL, sec)
+	return sec
 
 
-func _update_hit_stop() -> void:
-	if hit_stop_until <= 0:
+func _reset_stop() -> void:
+	time_fx.erase("stop")
+	stop_used = 0.0
+	stop_at = -99.0
+	stop_len = 0.0
+	stop_step = -1
+	text_keep.clear()
+	if impact_fx != null:
+		impact_fx.clear()
+
+
+# =====================================================================
+# 聲勢級打擊回饋：接觸 → 小豬與夥伴一起壓扁 → 近乎靜止 → 拉長彈開（全部是外觀，不碰規則位置）
+#   停頓期間小豬畫在「貼著被壓扁的夥伴」的位置（impact_pos），結束後很快接回真正的位置。
+#   動畫時間都用 fx_clock（真實秒數）：遊戲時間在停頓時幾乎不走，拿它計時動畫會一起凍住。
+# =====================================================================
+const IMPACT_IN := 0.025        # 停頓時幾秒內壓到底
+const IMPACT_OUT := 0.045       # 停頓結束後幾秒內由壓扁變成拉長
+const IMPACT_LIFE := 0.30       # 停頓結束後演多久
+const PIN_OUT := 0.05           # 停頓結束後幾秒內回到真正的位置
+const PIN_FAR := 150.0          # 真正的位置已經這麼遠（被接走、傳送）就直接過去
+
+
+# 變形曲線：-1＝壓到最扁，+1＝拉到最長，0＝原狀
+static func impact_wave(age: float, hold: float) -> float:
+	if hold > 0.0 and age < hold:
+		return -clampf(0.4 + 0.6 * age / IMPACT_IN, 0.0, 1.0)
+	var u := age - hold
+	if u >= IMPACT_LIFE:
+		return 0.0
+	if u < IMPACT_OUT:
+		return lerpf(-1.0, 1.0, u / IMPACT_OUT)
+	u -= IMPACT_OUT
+	return exp(-u * 13.0) * cos(u * 26.0)
+
+
+# 沿 axis 縮放 along、垂直方向縮放 across 的矩陣
+static func axis_scale(axis: Vector2, along: float, across: float) -> Transform2D:
+	var x := axis.x
+	var y := axis.y
+	var k := along - across
+	return Transform2D(Vector2(across + k * x * x, k * x * y), Vector2(k * x * y, across + k * y * y), Vector2.ZERO)
+
+
+# 撞擊點與法線（指向小豬）。引擎解完反彈後又往前走了一步，退回那一步才是真正接觸的樣子
+func _contact(ball: RigidBody2D, p: Dictionary) -> Array:
+	var br := float(ball.get_meta("br"))
+	var pos := ball.position - ball.linear_velocity * M.STEP
+	var st := PhysicsServer2D.body_get_direct_state(ball.get_rid())
+	if st != null:
+		for i in st.get_contact_count():
+			var other = st.get_contact_collider_object(i)
+			if other == null or int(other.get_meta("pi", -1)) != int(p["idx"]):
+				continue
+			var rel := pos - st.get_contact_collider_position(i)
+			if rel.length() > 1.0 and rel.length() < br + 6.0:
+				return [st.get_contact_collider_position(i), rel.normalized()]
+	var n: Vector2 = (ball.position - board.raw_center_of(p)).normalized()
+	if n == Vector2.ZERO:
+		n = Vector2.UP
+	return [ball.position - n * br, n]
+
+
+# 撞到夥伴（partner）或鐵樁、設施：套用停頓、變形、後退、震動
+func _impact(ball: RigidBody2D, p: Dictionary, gain: float, partner: bool) -> void:
+	var lv := M.feel_level(balls.ball_level(ball), gain, partner)
+	var hit := _contact(ball, p)
+	var n: Vector2 = hit[1]
+	# 後退沿小豬「撞進來」的方向；現在的速度已經是反彈後的，要用撞上之前那一步的
+	var vin: Vector2 = ball.get_meta("v_in", Vector2.ZERO)
+	var dir := vin.normalized() if vin.length() > 30.0 else -n
+	if not bool(p.get("sliding", false)):
+		var off: Vector2 = p.get("off", Vector2.ZERO) + dir * float(M.KNOCK[lv])
+		p["off"] = off.limit_length(float(M.KNOCK[M.LEVELS - 1]))
+	p["hit_t"] = Time.get_ticks_msec()
+	var stop := _hit_stop(float(M.STOP_SEC[lv])) if partner else 0.0
+	# 別人正停著的時候撞上：壓扁的樣子也停到同一刻
+	var hold := maxf(stop, float((time_fx.get("stop", {}) as Dictionary).get("left", 0.0)))
+	if partner:
+		_ouch(p, hold)
+	var amt := float(M.PART_SQUASH[lv])
+	var old: Dictionary = p.get("sq", {})
+	if old.is_empty() or fx_clock >= float(old["t0"]) + float(old["hold"]) or amt >= float(old["amt"]):
+		p["sq"] = {"t0": fx_clock, "hold": hold, "amt": amt, "n": n}
+	old = ball.get_meta("impact", {})
+	if old.is_empty() or fx_clock >= float(old["t0"]) + float(old["hold"]) or lv >= int(old["lv"]):
+		ball.set_meta("impact", {"t0": fx_clock, "hold": hold, "lv": lv, "n": n, "at": hit[0], "p": p})
+	if hold > 0.0:
+		_keep_clear(ball, p, hit[0], n, hold)
+	_add_shake(float(M.SHAKE[lv]))
+	if stop > 0.0 and lv >= M.LEVELS - 1 and not (impact_fx.visible and impact_fx.t0 == fx_clock):
+		impact_fx.start(hit[0], stop, fx_rng.randf_range(0.0, TAU))
+
+
+# 重擊停頓時浮字與音效字讓開（只改畫在哪裡，字的 p 與壽命不動）：
+# 停頓開始到彈開演完，蓋到小豬或夥伴的字改排到旁邊一欄，直到那個字自己消失。沒有停頓就完全不介入
+const TEXT_AREA := Rect2(16, 240, 688, 1040)   # 字能待的螢幕範圍：分數牌與訊息之下、算式條之上
+var text_keep: Array = []       # 要淨空的盤面範圍 [{r, end 到什麼時候（fx_clock）}]
+
+
+func _keep_clear(ball: RigidBody2D, p: Dictionary, at: Vector2, n: Vector2, hold: float) -> void:
+	var br := float(ball.get_meta("br"))
+	var pig := Rect2(at + n * br * 0.5, Vector2.ZERO).grow(br * 1.6)
+	pig = pig.merge(Rect2(pig.position + n * 60.0, pig.size))      # 彈開的頭一段也要看得到
+	# 很長的夥伴只管撞擊點附近
+	var body: Rect2 = board.rect_of(p).grow(8.0).intersection(Rect2(at, Vector2.ZERO).grow(130.0))
+	text_keep.append({"r": pig.merge(body) if body.has_area() else pig, "end": fx_clock + hold + IMPACT_LIFE})
+
+
+# 字畫出來的框；c＝基線中點。框比字略大，含描邊
+func _text_rect(font: Font, q: Dictionary, c: Vector2, pop := 1.0) -> Rect2:
+	var fs := int(float(int(q["s"])) * pop)
+	var w := font.get_string_size(String(q["text"] if q.has("text") else q["w"]), HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x + 14.0
+	return Rect2(c.x - w * 0.5, c.y - float(fs) - 1.0, w, float(fs) * 1.3 + 4.0)
+
+
+# TEXT_AREA 換成盤面座標
+func _text_area() -> Rect2:
+	var u := 1.0 / maxf(cam_zoom, 0.01)
+	return Rect2(cam_focus + (TEXT_AREA.position - Vector2(G.VIEW_W, G.VIEW_H) * 0.5) * u, TEXT_AREA.size * u)
+
+
+# 這個字現在該畫在哪裡；讓開過的字不放大，並且留在 TEXT_AREA 裡
+func _text_at(font: Font, q: Dictionary) -> Vector2:
+	var c: Vector2 = q["p"]
+	if not q.has("dodge"):
+		return c
+	c += q["dodge"] as Vector2
+	var r := _text_rect(font, q, c)
+	var a := _text_area()
+	return c + r.position.clamp(a.position, (a.end - r.size).max(a.position)) - r.position
+
+
+# 每次畫字之前：把蓋到淨空範圍的字各排一個空位
+func _dodge_texts(font: Font) -> void:
+	text_keep = text_keep.filter(func(k): return fx_clock < float(k["end"]))
+	if text_keep.is_empty():
 		return
-	if Time.get_ticks_msec() >= hit_stop_until or state != "flying":
-		hit_stop_until = 0
-		Engine.time_scale = time_base
+	var used: Array = text_keep.map(func(k): return k["r"])
+	var move: Array = []
+	for q in floaters + sfx_words:
+		var r := _text_rect(font, q, _text_at(font, q), 1.0 if q.has("dodge") else 1.5)
+		if not q.has("dodge") and text_keep.any(func(k): return r.intersects(k["r"])):
+			move.append(q)
+		else:
+			used.append(r)
+	var area := _text_area()
+	for q in move:
+		var c: Vector2 = q["p"]
+		var r := _text_rect(font, q, c)
+		var keep: Rect2 = text_keep[0]["r"]
+		for k in text_keep:
+			if r.intersects(k["r"]):
+				keep = k["r"]
+		var spot := _free_spot(r.size, keep, used, area)
+		used.append(Rect2(spot, r.size))
+		q["dodge"] = spot - r.position
+
+
+# 淨空範圍旁邊的空位：先空間大的那一側由上往下排成一欄，再另一側，都滿了排到上面、下面
+func _free_spot(size: Vector2, keep: Rect2, used: Array, area: Rect2) -> Vector2:
+	var right := area.end.x - keep.end.x >= keep.position.x - area.position.x
+	var tries: Array = []
+	for side in [right, not right]:
+		var x := keep.end.x + 6.0 if side else keep.position.x - 6.0 - size.x
+		for y in range(int(keep.position.y), int(keep.end.y - size.y) + 60, 3):
+			tries.append(Vector2(x, y))
+	var cx := clampf(keep.get_center().x - size.x * 0.5, area.position.x, maxf(area.position.x, area.end.x - size.x))
+	for i in range(0, 300, 3):
+		tries.append(Vector2(cx, keep.position.y - size.y - 4.0 - float(i)))
+	for i in range(0, 300, 3):
+		tries.append(Vector2(cx, keep.end.y + 4.0 + float(i)))
+	for at in tries:
+		var r := Rect2(at, size)
+		if area.encloses(r) and not used.any(func(o): return r.intersects(o)):
+			return at
+	return Vector2(cx, maxf(area.position.y, keep.position.y - size.y - 4.0))
+
+
+# 啾啾眼（> <）：夥伴被小豬撞到後閉眼 OUCH_SEC 秒，停頓的時間另計；期間再被撞就重新算。純外觀，照 fx_clock 走
+const OUCH_SEC := 0.45
+
+
+func _ouch(p: Dictionary, hold := 0.0) -> void:
+	p["ow_end"] = maxf(float(p.get("ow_end", 0.0)), fx_clock + hold + OUCH_SEC)
+
+
+func _part_ow(p: Dictionary) -> bool:
+	return fx_clock < float(p.get("ow_end", 0.0))
+
+
+# 手上那隻：真的被拉起來才閉眼（盤面上點一下轉 45° 不算），放開、取消後馬上張開
+func _ghost_ow() -> bool:
+	return _ghost_held() and (ghost_part < 0 or ghost_moved)
+
+
+# 手上那隻的掙扎姿勢（只疊在畫出來的樣子上，落點、角度、提示框都不看它）；沒抓著就是原樣
+var hold_t := -1.0              # 已經抓著幾秒（真實時間）；負數＝沒抓著
+
+
+func _tick_struggle(real_dt: float) -> void:
+	hold_t = maxf(0.0, hold_t) + real_dt if _ghost_ow() or (drag_hold and drag_idx >= 0) else -1.0
+
+
+func _struggle(id: String) -> Dictionary:
+	return ZART.struggle(id, DB.def(id), hold_t)
+
+
+# 小豬進到終點站動物（含被吐回來的那次）
+func on_pocket_enter(p: Dictionary) -> void:
+	_ouch(p)
+
+
+# 撞到實體設施（ball_mgr 呼叫）
+func on_hazard_touch(ball: RigidBody2D, p: Dictionary) -> void:
+	_impact(ball, p, 0.0, false)
+
+
+# 零件目前的壓扁變形（盤面座標，繞畫出來的中心）；沒在變形就是單位矩陣
+func _part_squash(p: Dictionary) -> Transform2D:
+	var sq: Dictionary = p.get("sq", {})
+	if sq.is_empty():
+		return Transform2D.IDENTITY
+	var age := fx_clock - float(sq["t0"])
+	var hold := float(sq["hold"])
+	if age >= hold + IMPACT_LIFE:
+		p.erase("sq")
+		return Transform2D.IDENTITY
+	var k := impact_wave(age, hold) * float(sq["amt"])
+	k *= 1.0 if k < 0.0 else 0.6   # 回彈時的拉長小一點
+	var ctr: Vector2 = board.center_of(p)
+	return Transform2D(0.0, ctr) * axis_scale(sq["n"], 1.0 + k, 1.0 - k * 0.6) * Transform2D(0.0, -ctr)
+
+
+# 小豬現在的變形 [沿軸, 垂直, 軸]：空陣列＝撞擊演完了
+func pig_impact(ball: RigidBody2D) -> Array:
+	var e: Dictionary = ball.get_meta("impact", {})
+	if e.is_empty():
+		return []
+	var age := fx_clock - float(e["t0"])
+	if age >= float(e["hold"]) + IMPACT_LIFE:
+		return []
+	var w := impact_wave(age, float(e["hold"]))
+	var rng: Array = M.SQUASH[int(e["lv"])]
+	if w < 0.0:
+		return [lerpf(1.0, float(rng[0]), -w), lerpf(1.0, float(rng[1]), -w), e["n"], w]
+	# 拉長沿著現在飛的方向
+	var v := ball.linear_velocity
+	var axis: Vector2 = v.normalized() if v.length() > 24.0 else e["n"]
+	return [lerpf(1.0, float(rng[1]), w), lerpf(1.0, float(rng[0]), w * 0.7), axis, w]
+
+
+# 停頓時小豬該畫在哪裡：貼著被壓扁、後退的夥伴表面。real＝真正的位置
+func impact_pos(ball: RigidBody2D, real: Vector2) -> Vector2:
+	var e: Dictionary = ball.get_meta("impact", {})
+	if e.is_empty() or float(e["hold"]) <= 0.0:
+		return real
+	var u := fx_clock - float(e["t0"]) - float(e["hold"])
+	if u >= PIN_OUT:
+		return real
+	var p: Dictionary = e["p"]
+	var on_part: Vector2 = _part_squash(p) * ((e["at"] as Vector2) + (p.get("off", Vector2.ZERO) as Vector2))
+	var pose := pig_impact(ball)
+	var pin := on_part + (e["n"] as Vector2) * float(ball.get_meta("br")) * (float(pose[0]) if float(pose[3]) < 0.0 else 1.0)
+	if u <= 0.0:
+		return pin
+	return real if pin.distance_to(real) > PIN_FAR else pin.lerp(real, u / PIN_OUT)
+
+
+# 畫零件專用的 draw_set_transform：疊上整顆零件的壓扁變形（見 _draw_parts）
+var _part_xf := Transform2D.IDENTITY
+
+func _pt(pos := Vector2.ZERO, rot := 0.0) -> void:
+	draw_set_transform_matrix(_part_xf * Transform2D(rot, pos))
 
 
 # 被擊中的零件往後退一點再彈回（純視覺偏移，碰撞位置不變）
@@ -2609,7 +3004,7 @@ func _start_slide(idx: int, from_pos: Vector2) -> void:
 	for i in range(slides.size() - 1, -1, -1):
 		if int(slides[i]["idx"]) == idx:
 			slides.remove_at(i)
-	if vec.length() < 1.0 or _time_locked():   # 滑行照系統時鐘，固定種子時直接到位
+	if vec.length() < 1.0:
 		p["off"] = Vector2.ZERO
 		p.erase("sliding")
 		return
@@ -2687,7 +3082,7 @@ func _flight_topleft() -> Vector2:
 
 
 # 放大視窗左上角的分數牌：跟著鏡頭走，分數越高字越大、裝飾越華麗
-func _draw_flight_score(font: Font) -> void:
+func _draw_flight_score(ci: CanvasItem, font: Font) -> void:
 	var gate := gate_t >= 0.0
 	if cam_zoom < 1.05 and not gate:
 		return
@@ -2722,7 +3117,7 @@ func _draw_flight_score(font: Font) -> void:
 		# 甩出去時的白色爆環
 		for i in 2:
 			var ph := fposmod(gate_t + float(i) * 0.16, 0.42) / 0.42
-			draw_arc(_flight_topleft() + Vector2(120.0, 90.0) * u,
+			ci.draw_arc(_flight_topleft() + Vector2(120.0, 90.0) * u,
 				(70.0 + 230.0 * ph) * u, 0.0, TAU, 40, Color(1, 1, 1, 0.85 * (1.0 - ph)), 5.0 * u)
 	fs = maxi(6, int(round(float(fs) * gs)))
 	var txt := "%d" % val
@@ -2740,37 +3135,37 @@ func _draw_flight_score(font: Font) -> void:
 		var spin := now * (0.9 if tier == 2 else 1.6)
 		var rad := maxf(r.size.x, r.size.y) * (0.92 if tier < 4 else 1.15)
 		var st := COMIC.burst(Vector2.ZERO, rad, 10 + tier * 2, 0.55, 0.08)
-		draw_set_transform(r.get_center(), spin, Vector2.ONE)
-		draw_colored_polygon(st, Color(COMIC.YEL.r, COMIC.YEL.g, COMIC.YEL.b, 0.30))
-		draw_set_transform(Vector2.ZERO)
+		ci.draw_set_transform(r.get_center(), spin, Vector2.ONE)
+		ci.draw_colored_polygon(st, Color(COMIC.YEL.r, COMIC.YEL.g, COMIC.YEL.b, 0.30))
+		ci.draw_set_transform(Vector2.ZERO)
 	# 速度線：左側三條（tier 3 以上）
 	if tier >= 3:
 		for i in 3:
 			var y := r.position.y + r.size.y * (0.25 + 0.25 * float(i))
-			draw_line(Vector2(r.position.x - 16.0 * u, y), Vector2(r.position.x - 3.0 * u, y),
+			ci.draw_line(Vector2(r.position.x - 16.0 * u, y), Vector2(r.position.x - 3.0 * u, y),
 				Color(1, 1, 1, 0.8), 3.0 * u)
 	# 底牌：硬陰影＋奶油牌＋粗黑框（tier 4 再加一圈金框）
-	COMIC.rrect(self, Rect2(r.position + Vector2(0, 6.0) * u, r.size), 12.0 * u, Color(0.03, 0.02, 0.06, 0.55))
-	COMIC.rrect(self, r, 12.0 * u, plaque)
-	COMIC.rrect_outline(self, r, 12.0 * u, COMIC.INK, 3.0 * u)
+	COMIC.rrect(ci, Rect2(r.position + Vector2(0, 6.0) * u, r.size), 12.0 * u, Color(0.03, 0.02, 0.06, 0.55))
+	COMIC.rrect(ci, r, 12.0 * u, plaque)
+	COMIC.rrect_outline(ci, r, 12.0 * u, COMIC.INK, 3.0 * u)
 	if tier >= 3:
-		COMIC.rrect_outline(self, r.grow(-4.0 * u), 10.0 * u, COMIC.YEL, 2.0 * u)
+		COMIC.rrect_outline(ci, r.grow(-4.0 * u), 10.0 * u, COMIC.YEL, 2.0 * u)
 	# 小標籤「本關累計／目標」貼在牌子右側，避免和上方提示列打架
 	var cfs := maxi(5, int(round(11.0 * u)))
 	if not gate:
 		var lx := r.end.x + 10.0 * u
 		var my := r.position.y + r.size.y * 0.5
-		COMIC.text(self, font, Vector2(lx, my - 4.0 * u), "本關累計", cfs, Color(1, 1, 1, 0.9), 2.2 * u)
-		COMIC.text(self, font, Vector2(lx, my + 13.0 * u), "突破線 %d" % int(target), cfs, COMIC.YEL, 2.2 * u)
+		COMIC.text(ci, font, Vector2(lx, my - 4.0 * u), "本關累計", cfs, Color(1, 1, 1, 0.9), 2.2 * u)
+		COMIC.text(ci, font, Vector2(lx, my + 13.0 * u), "突破線 %d" % int(target), cfs, COMIC.YEL, 2.2 * u)
 	# 分數本體：黑字不加外框（加了會糊），紅字才上黑外框
 	var tpos := Vector2(r.position.x + pad, r.position.y + float(fs) * 1.22)
 	var ow := 0.0 if ink_col == C_INK else 2.4 * u
-	COMIC.text(self, font, tpos, txt, fs, ink_col, ow)
+	COMIC.text(ci, font, tpos, txt, fs, ink_col, ow)
 	# 達標爆字：從上方砸下來
 	if gate and stamp > 0.0 and fly < 1.0:
 		var sfs := maxi(8, int(round(34.0 * u * (0.65 + 0.5 * stamp))))
 		var scol := Color(COMIC.YEL.r, COMIC.YEL.g, COMIC.YEL.b, clampf(1.0 - fly * 0.4, 0.0, 1.0))
-		COMIC.text(self, font, Vector2(r.position.x + 6.0 * u, r.position.y - 8.0 * u),
+		COMIC.text(ci, font, Vector2(r.position.x + 6.0 * u, r.position.y - 8.0 * u),
 			"突破！", sfs, scol, 3.0 * u)
 
 
@@ -2805,11 +3200,12 @@ func combo_fire_color(lv: int) -> Color:
 
 # 由 ball_mgr 每幾幀呼叫一次，在球身上噴火焰粒子
 func on_combo_flame(pos: Vector2, lv: int) -> void:
-	if _time_locked():
-		return   # 固定種子：火焰每個畫面幀抽亂數，會把飛行中的亂數順序打亂
+	if time_fx.has("stop"):
+		return   # 停頓時小豬定在原地，每幀照噴會疊成一團蓋住牠
 	var col: Color = combo_fire_color(lv)
-	var off: Vector2 = Vector2(randf_range(-1.0, 1.0), randf_range(-0.3, 1.0)) * (G.BALL_R * 0.62)
-	_add_fx(pos + off, Vector2(randf_range(-38.0, 38.0), randf_range(-90.0, -34.0)),
+	# 每個畫面幀都會抽，用特效自己的亂數
+	var off: Vector2 = Vector2(fx_rng.randf_range(-1.0, 1.0), fx_rng.randf_range(-0.3, 1.0)) * (G.BALL_R * 0.62)
+	_add_fx(pos + off, Vector2(fx_rng.randf_range(-38.0, 38.0), fx_rng.randf_range(-90.0, -34.0)),
 		0.26 + 0.06 * float(lv), col, 5.0 + 2.6 * float(lv), "flame")
 
 
@@ -2819,7 +3215,7 @@ func _combo_milestone(pos: Vector2, lv: int) -> void:
 	_add_float(pos + Vector2(0, -34), titles[mini(lv, 4)], col, 17)
 	_add_fx(pos, Vector2.ZERO, 0.85, col, 86.0, "ring")
 	_add_fx(pos, Vector2.ZERO, 0.5, Color(1, 0.92, 0.66, 0.9), 46.0, "ring")
-	_add_shake(SHAKE_BIG * 1.25)
+	_add_shake(SHAKE_EVT * 1.25)
 
 
 func on_ball_hit(ball: RigidBody2D, p: Dictionary, d: Dictionary, gain: float) -> void:
@@ -2837,16 +3233,13 @@ func on_ball_hit(ball: RigidBody2D, p: Dictionary, d: Dictionary, gain: float) -
 			_relic_pulse_mod("combo_hit")
 		_relic_hit_event(ball, p)
 	var col: Color = d["color"]
-	# 零件被擊退：往球飛來的方向彈開幾像素，之後彈回原位
-	var kick := ball.linear_velocity.normalized()
-	var off: Vector2 = p.get("off", Vector2.ZERO) + kick * 7.5
-	if not _time_locked():   # 固定種子：後退位移照畫面幀衰減，而部分效果是從這個位置起算
-		p["off"] = off.limit_length(11.0)
-	p["hit_t"] = Time.get_ticks_msec()
-	# 命中星花：從零件中心炸出 3 顆漫畫星星
+	_impact(ball, p, gain, not bool(p.get("seed", false)))
+	# 命中星花：從零件邊緣炸出 3 顆漫畫星星（從中心出發的話，停頓時會整顆蓋在「> <」上）
+	var srect: Rect2 = board.rect_of(p)
+	var sr := minf(srect.size.x, srect.size.y) * 0.5
 	for i in 3:
 		var sdir := Vector2(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)).normalized()
-		_add_fx(board.center_of(p), sdir * randf_range(46.0, 104.0), 0.26 + randf() * 0.14,
+		_add_fx(board.center_of(p) + sdir * sr, sdir * randf_range(46.0, 104.0), 0.26 + randf() * 0.14,
 			COMIC.YEL if i % 2 == 0 else COMIC.CREAM, randf_range(9.0, 14.0), "star")
 	# v7.1：飛行途中不再噴 +N 浮字（所有數字、金色字、音效爬升都留到進槽後的 TALLY 演出）
 	#        這裡只留「已記帳」的小亮點，讓彈跳本身看得清楚
@@ -2862,13 +3255,8 @@ func on_ball_hit(ball: RigidBody2D, p: Dictionary, d: Dictionary, gain: float) -
 	if lv > combo_lv:
 		combo_lv = lv
 		_combo_milestone(ball.position, lv)
-	if gain >= 30.0:
-		_hit_stop(0.05 if gain < 60.0 else 0.08)
 	if gain >= 40.0:
 		_add_fx(ball.position, Vector2.ZERO, 0.42, C_WARM, 24.0, "ring")
-		_add_shake(SHAKE_BIG * 0.7)
-	else:
-		_add_shake(SHAKE_HIT * 0.45)
 	if debug and total_hits <= 12:
 		print("HIT %s gain=%.0f" % [String(d["name"]), gain])
 
@@ -2876,7 +3264,7 @@ func on_ball_hit(ball: RigidBody2D, p: Dictionary, d: Dictionary, gain: float) -
 func on_ball_mult(ball: RigidBody2D, mult: float) -> void:
 	_add_float(ball.position + Vector2(0, -16), "聲勢 ×%.2f" % mult, C_WARM, 17)
 	_add_fx(ball.position, Vector2.ZERO, 0.45, C_WARM, 30.0, "ring")
-	_add_shake(SHAKE_BIG)
+	_add_shake(SHAKE_EVT)
 
 
 # =====================================================================
@@ -2897,7 +3285,7 @@ func on_ball_state(ball: RigidBody2D, kind: String, at: Vector2) -> void:
 func on_relay_mul(ball: RigidBody2D, mul: float, at: Vector2) -> void:
 	_add_float(at + Vector2(0, -18), "×接力 %.2f" % mul, Color("#ff8fb1"), 18)
 	_add_fx(at, Vector2.ZERO, 0.45, Color("#ff8fb1"), 28.0, "ring")
-	_add_shake(SHAKE_BIG * 0.6)
+	_add_shake(SHAKE_EVT * 0.6)
 
 
 # v6.0 搬運連段：被動物搬第 n 次，整顆球聲勢 ×mul（畫面上直接跳 ×1.20 → ×1.44 …）
@@ -2911,14 +3299,14 @@ func on_sonic(ball: RigidBody2D, at: Vector2, sp: float) -> void:
 	_add_float(at + Vector2(0, -30), "音爆！", Color("#fff3b0"), 22)
 	_add_fx(at, Vector2.ZERO, 0.5, Color("#fff3b0"), 46.0, "ring")
 	_add_fx(at, ball.linear_velocity * 0.1, 0.3, COMIC.CREAM, 30.0, "speed")
-	_add_shake(SHAKE_BIG)
-	_hit_stop(0.05)
+	_add_shake(SHAKE_EVT)
+	_hit_stop(float(M.STOP_SEC[2]))
 
 
 func on_shockwave(_ball: RigidBody2D, ctr: Vector2, rad: float) -> void:
 	_add_float(ctr + Vector2(0, -20), "震波！", Color("#b07cff"), 17)
 	_add_fx(ctr, Vector2.ZERO, 0.42, Color("#b07cff"), rad * 0.9, "ring")
-	_add_shake(SHAKE_BIG * 0.8)
+	_add_shake(SHAKE_EVT * 0.8)
 
 
 func on_filings(ball: RigidBody2D, at: Vector2, n: int) -> void:
@@ -2952,7 +3340,7 @@ func on_pocket_spit(ball: RigidBody2D, at: Vector2, where: String) -> void:
 	var word := "珍珠吐回！" if where == "same" else ("跳電逃脫！" if where == "land" else "噴泉！")
 	_add_float(at + Vector2(0, -26), word, Color("#8ee6c8"), 20)
 	_add_fx(at, Vector2.ZERO, 0.5, Color("#8ee6c8"), 34.0, "ring")
-	_add_shake(SHAKE_BIG)
+	_add_shake(SHAKE_EVT)
 
 
 func on_layer_overflow(src: RigidBody2D, lv: int) -> void:
@@ -2978,7 +3366,7 @@ func on_echo_relay(_ball: RigidBody2D, at: Vector2) -> void:
 func on_echo_second_roar(at: Vector2) -> void:
 	_add_float(at + Vector2(0, -24), "再吼一次！", Color("#ffb347"), 18)
 	_add_fx(at, Vector2.ZERO, 0.45, Color("#ffb347"), 40.0, "ring")
-	_add_shake(SHAKE_BIG * 0.7)
+	_add_shake(SHAKE_EVT * 0.7)
 
 
 func on_eagle_feed(_ball: RigidBody2D, at: Vector2) -> void:
@@ -3008,7 +3396,7 @@ func on_volt_orbs(_ball: RigidBody2D, at: Vector2) -> void:
 func on_scatter(_ball: RigidBody2D, at: Vector2, n: int) -> void:
 	_note_reaction()
 	_add_float(at + Vector2(0, -22), "麻雀散羽 ×%d" % n, Color("#c99a6b"), 16)
-	_add_shake(SHAKE_BIG * 0.5)
+	_add_shake(SHAKE_EVT * 0.5)
 
 
 func on_peck_animal(_ball: RigidBody2D, from: Vector2, to: Vector2) -> void:
@@ -3050,7 +3438,7 @@ func on_water_cannon(_ball: RigidBody2D, at: Vector2, n: int) -> void:
 func on_demolish(_ball: RigidBody2D, at: Vector2, n: int) -> void:
 	_note_reaction()
 	_add_float(at + Vector2(0, -34), "音爆拆遷！×%d" % n, Color("#ff9a4d"), 20)
-	_add_shake(SHAKE_BIG)
+	_add_shake(SHAKE_EVT)
 	_add_fx(at, Vector2.ZERO, 0.45, Color("#ffb066"), 64.0, "ring")
 
 
@@ -3138,7 +3526,7 @@ func on_hippo_ferment(_ball: RigidBody2D, at: Vector2) -> void:
 func on_layer_hit(_ball: RigidBody2D, at: Vector2, lay: int) -> void:
 	_note_reaction()
 	_add_float(at + Vector2(0, -30), "合體 ×%d 連爆！" % (lay + 1), Color("#c58cff"), 18)
-	_add_shake(SHAKE_BIG * 0.5)
+	_add_shake(SHAKE_EVT * 0.5)
 
 
 func on_pearl_spit(ball: RigidBody2D, at: Vector2) -> void:
@@ -3153,7 +3541,7 @@ func on_pearl_steal(_ball: RigidBody2D, at: Vector2, pts: float) -> void:
 func on_eel_chain(_ball: RigidBody2D, at: Vector2, n: int) -> void:
 	_note_reaction()
 	_add_float(at + Vector2(0, -34), "全場感電 ×%d" % n, Color("#ffe066"), 18)
-	_add_shake(SHAKE_BIG * 0.6)
+	_add_shake(SHAKE_EVT * 0.6)
 
 
 func on_star_burst(_ball: RigidBody2D, at: Vector2, n: int) -> void:
@@ -3163,7 +3551,7 @@ func on_star_burst(_ball: RigidBody2D, at: Vector2, n: int) -> void:
 
 func on_whale_fountain(_ball: RigidBody2D, at: Vector2) -> void:
 	_add_float(at + Vector2(0, -30), "永動噴泉！", Color("#8fd6ff"), 20)
-	_add_shake(SHAKE_BIG)
+	_add_shake(SHAKE_EVT)
 
 
 func on_ball_split(src: RigidBody2D, _child: RigidBody2D) -> void:
@@ -3172,10 +3560,11 @@ func on_ball_split(src: RigidBody2D, _child: RigidBody2D) -> void:
 	_relic_split_event()
 	_add_float(src.position + Vector2(0, -12), "援軍！", Color("#8ee6c8"), 15)
 	_add_fx(src.position, Vector2.ZERO, 0.55, Color("#8ee6c8"), 30.0, "ring")
-	_add_shake(SHAKE_BIG)
+	_add_shake(SHAKE_EVT)
 
 
-func on_field_trigger(ball: RigidBody2D, ctr: Vector2, d: Dictionary) -> void:
+func on_field_trigger(ball: RigidBody2D, ctr: Vector2, d: Dictionary, p: Dictionary = {}) -> void:
+	_ouch(p)
 	var col: Color = d["color"]
 	_add_float(ctr + Vector2(0, -6), String(d["tag"]), col, 13)
 	_add_fx(ctr, Vector2.ZERO, 0.4, col, 22.0, "ring")
@@ -3224,7 +3613,7 @@ func on_fuse_burst(at: Vector2) -> void:
 		_add_fx(at, Vector2(randf_range(-260, 260), randf_range(-300, 140)), 0.5,
 			Color("#ff9d5a"), 6.0, "spark")
 	_add_float(at + Vector2(0, -24), "炸！", Color("#ff6b3d"), 18)
-	_add_shake(SHAKE_BIG * 1.4)
+	_add_shake(SHAKE_EVT * 1.4)
 
 
 func on_lucky(ball: RigidBody2D, label: String, col: Color) -> void:
@@ -3245,6 +3634,7 @@ func on_leap(ball: RigidBody2D, ctr: Vector2) -> void:
 
 # 動物接住小豬（ball_mgr 的 catch）：浮字＋圈
 func on_catch(ball: RigidBody2D, p: Dictionary, d: Dictionary) -> void:
+	_ouch(p)
 	var ctr: Vector2 = board.center_of(p)
 	# v4.76 大象：吸球 → 換「噴射」那張圖，停半拍再沿象鼻方向噴出去
 	if String(p.get("id", "")) == "elephant":
@@ -3318,7 +3708,7 @@ func on_roar(ball: RigidBody2D, p: Dictionary, n: int) -> void:
 	_add_sfx(ctr + Vector2(0, -36), "吼！", COMIC.YEL, 28)
 	_add_float(ctr + Vector2(0, -60), "全體接力 +%d" % n, Color("#ff8fb1"), 14)
 	_add_fx(ctr, Vector2.ZERO, 0.5, C_WARM, 60.0, "ring")
-	_add_shake(SHAKE_BIG * 0.8)
+	_add_shake(SHAKE_EVT * 0.8)
 
 
 # v5.0 獅吼：動物全盤亂跑（先給回饋字，實際搬遷在下一幀）
@@ -3339,7 +3729,7 @@ func on_roar_scramble_moved(moves: Array) -> void:
 		scramble_fx.append({"from": from, "to": to, "t0": now, "dur": int(SLIDE_T * 1000.0)})
 		_add_fx(from, (to - from).normalized() * 40.0, 0.3, Color("#cdbba4"), 16.0, "spark")
 		ctr += to
-	_add_shake(SHAKE_BIG * 0.6)
+	_add_shake(SHAKE_EVT * 0.6)
 	if not moves.is_empty():
 		_add_fx(ctr / float(moves.size()), Vector2.ZERO, 0.45, Color("#ffe9b0"), 46.0, "ring")
 
@@ -3427,7 +3817,7 @@ func on_peg_hit(ball: RigidBody2D, ctr: Vector2, hp: int, destroyed: bool) -> vo
 		for i in 7:
 			_add_fx(ctr, Vector2(randf_range(-90, 90), randf_range(-110, 30)), 0.45,
 				Color("#c9cede"), 5.0, "spark")
-		_add_shake(SHAKE_BIG * 0.6)
+		_add_shake(SHAKE_EVT * 0.6)
 	elif hp <= 2:
 		_add_float(ctr + Vector2(0, -10), "樁 %d" % hp, Color("#b9c4d8"), 11)
 
@@ -3588,7 +3978,7 @@ func on_hazard_broken(ball: RigidBody2D, ctr: Vector2, d: Dictionary, bonus: flo
 	for i in 8:
 		_add_fx(ctr, Vector2(randf_range(-100, 100), randf_range(-120, 30)), 0.45,
 			C_BOSS_RED if i % 2 == 0 else HAZ.YEL, 5.0, "spark")
-	_add_shake(SHAKE_BIG * 0.7)
+	_add_shake(SHAKE_EVT * 0.7)
 
 
 func on_web_shot(from: Vector2, to: Vector2) -> void:
@@ -3604,6 +3994,7 @@ func on_ball_returned() -> void:
 	balls.end_flight()
 	state = "build"
 	state_t = 0.0
+	_tick_time(0.0)
 	pull_drag = false
 	# 力道不足退回來時，手牌已在發射前收進棄牌堆，這裡要重新補滿
 	# （抽牌堆空了就從棄牌堆洗回來），否則會變成空手無法擺盤
@@ -3795,7 +4186,7 @@ func _wait_tally(sec: float) -> void:
 	var left := sec + tally_debt
 	while left > 0.0:
 		await get_tree().process_frame
-		left -= get_process_delta_time() / maxf(0.01, Engine.time_scale)
+		left -= real_delta(get_process_delta_time())
 		if tally_skip:
 			tally_debt = 0.0
 			return
@@ -5357,7 +5748,7 @@ func _draw() -> void:
 		_draw_coins(font)
 		_draw_landing(font)
 		_draw_rail(font)
-		_draw_flight_score(font)
+		_draw_flight_score(self, font)
 		# v7.1：結算演出（暗場＋只亮當前那一拍＋比分跑道），畫在 HUD 之前，
 		# 這樣頂部記分板與底下的集球槽都保持亮著，只有盤面被壓暗
 		if state == "tally":
@@ -5932,12 +6323,25 @@ func _draw_parts(font: Font) -> void:
 		for i in board.parts.size():
 			var q: Dictionary = board.parts[i]
 			if board.alive(q) and int(q["layer"]) == layer and not _part_lifted(i):
+				_begin_part(q)
 				_draw_part_shadow(q, t)
+				_begin_part({})
 		for i in board.parts.size():
 			var p: Dictionary = board.parts[i]
 			if not board.alive(p) or int(p["layer"]) != layer or _part_lifted(i):
 				continue
+			_begin_part(p)
 			_draw_one_part(p, font, t, i)
+			_begin_part({})
+
+
+# 被撞的零件整顆壓扁再回彈（影子、本體、貼圖、設施都一樣）；空字典＝還原
+func _begin_part(p: Dictionary) -> void:
+	var was := _part_xf
+	_part_xf = Transform2D.IDENTITY if p.is_empty() else _part_squash(p)
+	HAZ.base = _part_xf
+	if _part_xf != was:
+		_pt()
 
 
 # 實體動物與鐵樁的影子：輪廓跟本體一致（含刺、耳朵、手繪圖），位移固定往右下，不跟著旋轉。
@@ -5955,27 +6359,27 @@ func _draw_part_shadow(p: Dictionary, t: float) -> void:
 	var rot := deg_to_rad(float(int(p.get("rot", 0))))
 	if ART.sprite_kind(d) != "":
 		var sp := _sprite_pose(p, d)
-		draw_set_transform(ctr + Vector2(5, 6), rot, Vector2.ONE)
+		_pt(ctr + Vector2(5, 6), rot)
 		ART.sprite(self, ART.sprite_kind(d), sp["state"], sp["w"], ink.a, sp["squash"], ink)
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		_pt()
 		return
 	var off := Vector2(7, 7)
 	match shape:
 		"poly":
-			draw_set_transform(off)
+			_pt(off)
 			draw_colored_polygon(COMIC.inflated(PG.poly_points(d, ctr, int(p["rot"])), 4.0), ink)
 		"arc":
-			draw_set_transform(off)
+			_pt(off)
 			draw_colored_polygon(COMIC.inflated(PG.arc_points(d, ctr, int(p["rot"]), 12)["loop"], 4.0), ink)
 		"rotor":
 			var r: Rect2 = board.rect_of(p)
 			draw_rect(Rect2(r.position + off, r.size).grow(4.0), ink, true)
 		_:
 			# 桿子整根跟著角度轉；圓身與徽章不轉（跟本體的畫法一樣）
-			draw_set_transform(ctr + (off if shape == "rect" else Vector2(6, 6)), rot if shape == "rect" else 0.0)
+			_pt(ctr + (off if shape == "rect" else Vector2(6, 6)), rot if shape == "rect" else 0.0)
 			for q in _part_outline(p, d, t):
 				draw_colored_polygon(q, ink)
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_pt()
 
 
 # 桿子、圓身、徽章、鐵樁的外輪廓（中心在原點、未旋轉），尺寸同 _draw_bar／_draw_peg／_draw_badge
@@ -6035,7 +6439,7 @@ func _draw_one_part(p: Dictionary, font: Font, t: float, i: int) -> void:
 			return  # 洞口畫在下面的結算帶（_draw_landing）
 		_:
 			_draw_peg(p, d, font)
-	if shape == "poly" or shape == "arc" or shape == "rotor":
+	if shape == "poly" or shape == "rotor":
 		_part_edge(p, d, shape)
 	if shape != "zone" and shape != "field":
 		_part_facing(p, d)
@@ -6048,9 +6452,10 @@ func _draw_one_part(p: Dictionary, font: Font, t: float, i: int) -> void:
 #   麻雀（v4.86）：平常收翅，定時張翅（open）；被球打到 0.24 秒內換成「被打到」那張，並做擠壓變形
 func _draw_sprite_part(p: Dictionary, d: Dictionary) -> void:
 	var sp := _sprite_pose(p, d)
-	draw_set_transform(board.center_of(p), deg_to_rad(float(int(p.get("rot", 0)))), Vector2.ONE)
-	ART.sprite(self, ART.sprite_kind(d), sp["state"], sp["w"], 1.0, sp["squash"])
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_pt(board.center_of(p), deg_to_rad(float(int(p.get("rot", 0)))))
+	ART.sprite(self, ART.sprite_kind(d), sp["state"], sp["w"], 1.0, sp["squash"], Color.WHITE,
+		d.get("sprite_eyes", {}) if _part_ow(p) else {})
+	_pt()
 
 
 func _sprite_pose(p: Dictionary, d: Dictionary) -> Dictionary:
@@ -6128,6 +6533,8 @@ func _part_stack_chip(p: Dictionary, font: Font) -> void:
 # 擊中閃白：零件被撞後 0.17 秒內蓋一層白色爆閃（越剛撞越亮）
 func _part_flash(p: Dictionary, k: float = 1.0) -> void:
 	var f := 1.0 - clampf(float(Time.get_ticks_msec() - int(p.get("hit_t", 0))) / 170.0, 0.0, 1.0)
+	if float((p.get("sq", {}) as Dictionary).get("hold", 0.0)) > 0.0:
+		k *= 0.45   # 重擊停頓：壓扁的樣子才是重點，別讓白光蓋掉
 	if f <= 0.02:
 		return
 	var ctr: Vector2 = board.center_of(p)
@@ -6220,7 +6627,7 @@ func _draw_peg(p: Dictionary, d: Dictionary, font: Font) -> void:
 	ART.back(self, look, ctr, rad, c, t)
 	COMIC.disc(self, ctr, rad, c, 4.0)
 	draw_circle(ctr + Vector2(-rad * 0.42, -rad * 0.46), rad * 0.18, COMIC.CREAM)
-	ART.front(self, look, ctr, rad, c)
+	ART.front(self, look, ctr, rad, c, _part_ow(p))
 	if boost > 1.001:
 		var pts := COMIC.burst(ctr, rad + 9.0, 9, 0.72)
 		draw_polyline(pts, C_WARM, 3.0)
@@ -6235,7 +6642,7 @@ func _draw_bar(p: Dictionary, d: Dictionary, font: Font) -> void:
 	var half := PG.bar_half(d) * float(p.get("len_mul", 1.0))
 	var ctr: Vector2 = board.center_of(p)
 	# 360 度自由旋轉：整根桿子繞中心轉（角度 5 度為單位）
-	draw_set_transform(ctr, deg_to_rad(float(int(p["rot"]))), Vector2.ONE)
+	_pt(ctr, deg_to_rad(float(int(p["rot"]))))
 	var a := Vector2(-half, 0)
 	var b := Vector2(half, 0)
 	var lens := Vector2(0, radius * 0.36)
@@ -6276,12 +6683,12 @@ func _draw_bar(p: Dictionary, d: Dictionary, font: Font) -> void:
 	face.erase("shell")
 	ART.back(self, face, b, radius * 0.95, c)
 	COMIC.disc(self, b, radius * 0.95, c.darkened(0.12), 3.0)
-	ART.front(self, face, b, radius * 0.95, c)
+	ART.front(self, face, b, radius * 0.95, c, _part_ow(p))
 	if float(d.get("kick", 0.0)) > 0.0:
 		var pl := 0.5 + 0.5 * sin(Time.get_ticks_msec() / 1000.0 * 3.4)
 		var pts := COMIC.burst(ctr, radius + 8.0 + 3.0 * pl, 8, 0.7)
 		draw_polyline(pts, COMIC.YEL, 2.5)
-	draw_set_transform(Vector2.ZERO)
+	_pt()
 
 
 # 徽章狀零件：像機台上的大型得分靶（爆炸形底板＋圓盤）
@@ -6304,7 +6711,7 @@ func _draw_badge(p: Dictionary, d: Dictionary, font: Font) -> void:
 			var ph := fmod(t * 0.7 + float(rk2) / 3.0, 1.0)
 			draw_arc(ctr, rad * (0.30 + 0.62 * ph), 0.0, TAU, 20,
 				Color(COMIC.INK.r, COMIC.INK.g, COMIC.INK.b, 0.55 * (1.0 - ph)), 2.5)
-	ART.front(self, look, ctr, rad * 0.9, c)
+	ART.front(self, look, ctr, rad * 0.9, c, _part_ow(p))
 	# 標籤：奶油小標
 	var w := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x + 12.0
 	var lb := Rect2(ctr.x - w * 0.5, ctr.y + rad + 10.0, w, 17.0)
@@ -6372,7 +6779,7 @@ func _draw_poly_part(p: Dictionary, d: Dictionary, font: Font) -> void:
 	var look: Dictionary = d.get("look", {})
 	var fr := short * float(d.get("face_scale", 0.16))
 	ART.back(self, look, pc, fr, c)
-	ART.front(self, look, pc, fr, c)
+	ART.front(self, look, pc, fr, c, _part_ow(p))
 	var tag := String(d["tag"])
 	var tw := font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x + 12.0
 	var tr := Rect2(ctr.x - tw * 0.5, r.end.y + 5.0, tw, 16.0)
@@ -6412,6 +6819,7 @@ func _draw_arc_part(p: Dictionary, d: Dictionary, font: Font) -> void:
 	draw_line(outer[0], inner[0], C_INK, 2.5)
 	draw_line(outer[outer.size() - 1], inner[inner.size() - 1], C_INK, 2.5)
 	var look: Dictionary = d.get("look", {})
+	_part_edge(p, d, "arc")   # 頭要蓋在描邊上，描邊才不會劃過眼睛
 	if not look.is_empty():
 		var last := outer.size() - 1
 		var hd: Vector2 = (outer[last] + inner[mini(last, inner.size() - 1)]) * 0.5
@@ -6419,7 +6827,7 @@ func _draw_arc_part(p: Dictionary, d: Dictionary, font: Font) -> void:
 		COMIC.disc(self, hd, hr, c, 3.0)
 		var face := look.duplicate()
 		face.erase("scales")
-		ART.front(self, face, hd, hr, c)
+		ART.front(self, face, hd, hr, c, _part_ow(p))
 		if bool(look.get("scales", false)):
 			for i in range(1, outer.size() - 1, 2):
 				var m: Vector2 = (outer[i] + inner[mini(i, inner.size() - 1)]) * 0.5
@@ -6452,7 +6860,7 @@ func _draw_rotor_part(p: Dictionary, d: Dictionary, idx: int) -> void:
 	# 底座：奶油圓盤＋黑邊，讓旋轉件像鎖在機台上的機械
 	draw_circle(ctr, base_r, COMIC.CREAM, true)
 	draw_arc(ctr, base_r, 0.0, TAU, 24, C_INK, 3.0)
-	draw_set_transform(ctr, ang, Vector2.ONE)
+	_pt(ctr, ang)
 	for b in blades:
 		var spin_ang: float = PI * float(b) / float(blades) if blades > 1 else 0.0
 		var a2: Vector2 = Vector2(-half, 0).rotated(spin_ang)
@@ -6462,7 +6870,7 @@ func _draw_rotor_part(p: Dictionary, d: Dictionary, idx: int) -> void:
 		draw_line(a2 + Vector2(0, -rad * 0.34), b2 + Vector2(0, -rad * 0.34), COMIC.CREAM, rad * 0.55)
 		draw_circle(a2, rad * 0.92, c.darkened(0.25))
 		draw_circle(b2, rad * 0.92, c.darkened(0.25))
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_pt()
 	var look: Dictionary = d.get("look", {})
 	if look.is_empty():
 		COMIC.disc(self, ctr, 9.0, COMIC.YEL, 3.0)
@@ -6471,7 +6879,7 @@ func _draw_rotor_part(p: Dictionary, d: Dictionary, idx: int) -> void:
 		var hr := maxf(12.0, rad * 0.95)
 		ART.back(self, look, ctr, hr, c, Time.get_ticks_msec() / 1000.0)
 		COMIC.disc(self, ctr, hr, c.lightened(0.15), 3.0)
-		ART.front(self, look, ctr, hr, c)
+		ART.front(self, look, ctr, hr, c, _part_ow(p))
 	if d.has("swing_amp"):
 		# 擺動槓桿：樞軸兩側的彈簧記號
 		var ax := Vector2(cos(ang + PI * 0.5), sin(ang + PI * 0.5)) * (rad + 9.0)
@@ -6505,7 +6913,7 @@ func _draw_field_part(p: Dictionary, d: Dictionary, t: float) -> void:
 		var olook: Dictionary = d.get("look", {})
 		ART.back(self, olook, ctr, 19.0, c, t)
 		COMIC.disc(self, ctr, 19.0, c, 3.0)
-		ART.front(self, olook, ctr, 19.0, c)
+		ART.front(self, olook, ctr, 19.0, c, _part_ow(p))
 		return
 	if eff == "catch":
 		# 俯衝圈（老鷹）：圈子＝抓的範圍，虛線一圈一圈往內收，面向記號指出丟下去的方向
@@ -6519,7 +6927,7 @@ func _draw_field_part(p: Dictionary, d: Dictionary, t: float) -> void:
 		var cr := rad * 0.3
 		ART.back(self, clook, ctr, cr, c, t)
 		COMIC.disc(self, ctr, cr, c, 3.0)
-		ART.front(self, clook, ctr, cr, c)
+		ART.front(self, clook, ctr, cr, c, _part_ow(p))
 		ART.facing(self, {}, ctr, balls.face_vec(p, d), rad, c)
 		return
 	if eff == "magnet":
@@ -6533,7 +6941,7 @@ func _draw_field_part(p: Dictionary, d: Dictionary, t: float) -> void:
 		var er := rad * 0.24
 		ART.back(self, elook, ctr, er, c, t)
 		COMIC.disc(self, ctr, er, c, 3.0)
-		ART.front(self, elook, ctr, er, c)
+		ART.front(self, elook, ctr, er, c, _part_ow(p))
 		return
 	if eff == "slide":
 		_draw_slide_part(p, d, t)
@@ -6553,15 +6961,16 @@ func _draw_field_part(p: Dictionary, d: Dictionary, t: float) -> void:
 	var flook: Dictionary = d.get("look", {})
 	if int(flook.get("flock", 0)) > 0:
 		# 雁群／魚群：成群的小剪影沿著帶子前進
-		ART.flock(self, flook, a, b, String(d.get("region", "sky")), t, radius * 0.75)
+		ART.flock(self, flook, a, b, String(d.get("region", "sky")), t, radius * 0.75, _part_ow(p))
 		return
 	if String(flook.get("shell", "")) == "spiral":
 		# 蝸牛：帶子一端是蝸牛殼＋頭，身後拖著黏液點
 		var sc := a + (b - a).normalized() * radius * 0.2
 		COMIC.disc(self, b, radius * 0.7, Color("#c9b98f"), 2.5)
-		ART.front(self, {"eyes": "sleepy"}, b, radius * 0.7, c)
+		if not _part_ow(p):
+			ART.front(self, {"eyes": "sleepy"}, b, radius * 0.7, c)
 		COMIC.disc(self, sc + (b - a).normalized() * radius * 1.2, radius * 1.05, c, 3.0)
-		ART.front(self, {"shell": "spiral"}, sc + (b - a).normalized() * radius * 1.2, radius * 1.05, c)
+		ART.front(self, {"shell": "spiral"}, sc + (b - a).normalized() * radius * 1.2, radius * 1.05, c, _part_ow(p))
 	for k in 4:
 		var ph := fmod(t * 0.9 + float(k) / 4.0, 1.0)
 		var q := a.lerp(b, ph)
@@ -6572,6 +6981,9 @@ func _draw_field_part(p: Dictionary, d: Dictionary, t: float) -> void:
 			var nv := Vector2(-av.y, av.x)
 			draw_line(q + av * 7.0, q + av * 7.0 - av * 9.0 + nv * 7.0, C_INK, 3.0)
 			draw_line(q + av * 7.0, q + av * 7.0 - av * 9.0 - nv * 7.0, C_INK, 3.0)
+	if _part_ow(p) and String(flook.get("shell", "")) == "spiral":
+		# 蝸牛的「> <」畫在黏液點上面，不然常被蓋住
+		ART.front(self, {"eyes": "sleepy"}, b, radius * 0.7, c, true, true)
 
 
 # 企鵝冰面：沿企鵝面向（旋轉 0° 朝右）畫一條淡冰藍帶，箭頭往滑行方向流，企鵝站在起點
@@ -6599,7 +7011,7 @@ func _draw_slide_part(p: Dictionary, d: Dictionary, t: float) -> void:
 	var pr := radius * 0.95
 	COMIC.disc(self, pc, pr, d["color"], 3.0)
 	draw_circle(pc + Vector2(0, pr * 0.2), pr * 0.62, COMIC.CREAM)
-	ART.front(self, d.get("look", {}), pc, pr, d["color"])
+	ART.front(self, d.get("look", {}), pc, pr, d["color"], _part_ow(p))
 
 
 # 前緣橫木板（catch_bin.LIP_TOP）蓋住下半截，進槽的球又停在木板正上方，
@@ -6670,7 +7082,7 @@ func _draw_landing(font: Font) -> void:
 			tag_text = "複製"
 		elif String(d["eff"]) == "pocket_chain":
 			tag_text = "連鎖"
-		ART.pocket(self, d, r, Time.get_ticks_msec() / 1000.0)
+		ART.pocket(self, d, r, Time.get_ticks_msec() / 1000.0, _part_ow(p))
 		# 倍率（墨）＋點數（奶油）排同一行
 		var pts_text := "+%d" % int(d["pts"])
 		var tag_w := font.get_string_size(tag_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
@@ -7061,6 +7473,11 @@ func _ghost_tray() -> float:
 	return smoothstep(top - 18.0 if zone else G.FIELD_BOTTOM, top, ghost_ptr.y)
 
 
+# 還抓在手上（不是放開後飄回去／落下的路上）
+func _ghost_held() -> bool:
+	return ghost_on and (move_idx == ghost_part if ghost_part >= 0 else drag_idx >= 0 and _hand_lifted(drag_idx))
+
+
 func _ghost_id() -> String:
 	return String(board.parts[ghost_part]["id"]) if ghost_part >= 0 else String(ghost_card["id"])
 
@@ -7079,7 +7496,7 @@ func _tick_ghost_walk(raw_delta: float) -> void:
 			or (ghost_part >= 0 and (ghost_part >= board.parts.size() or not board.alive(board.parts[ghost_part]))):
 		ghost_on = false
 		return
-	var held := (ghost_part >= 0 and move_idx == ghost_part) or (hi >= 0 and drag_idx == hi)
+	var held := _ghost_held()
 	var hk := 1.0 if ghost_part >= 0 else _hand_beast_k(DB.def(_ghost_id()))
 	var goal := drag_pos
 	var k := 1.0
@@ -7262,7 +7679,8 @@ func _draw_hand_card(font: Font, i: int, layer: int) -> void:
 		# 棲地色底線：天／陸／海一眼分得出來，又不像卡片框（跟著腳走，像踩著一條棲地）
 		draw_line(Vector2(ctr.x - 18.0, r.position.y + 45.0),
 			Vector2(ctr.x + 18.0, r.position.y + 45.0), lc, 3.0)
-		_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, 0.0 if used else ph, {} if used else walk, "shadow")
+		_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, 0.0 if used else ph, {} if used else walk, "shadow",
+			drag_hold and drag_idx == i and not used)
 		return
 	if layer == 2:
 		_draw_hand_label(font, i, ctr.x, r.position.y + 64.0, used, afford)
@@ -7272,7 +7690,8 @@ func _draw_hand_card(font: Font, i: int, layer: int) -> void:
 		_draw_hand_beast(id, d, ctr, 1.0, 0.0, hnow, 0.0, {})
 		draw_circle(ctr, 21.0, Color(0.94, 0.92, 0.88, 0.55))
 	else:
-		_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, ph, walk)
+		# 點一下抓著、還沒移動時牠仍站在手牌台上
+		_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, ph, walk, "body", drag_hold and drag_idx == i)
 		if not afford:
 			# 派遣點不夠：動物蒙一層灰（沿著本體輪廓，不是一塊圓）
 			_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, ph, walk, "dim")
@@ -7311,23 +7730,27 @@ func _draw_hand_label(font: Font, i: int, cx: float, ty: float, used: bool, affo
 
 # 手牌台上的一隻：跟動物園同一張肖像，縮到 fit+寬度，會呼吸／小跳／走動（dir≠0 表示正在往那邊走）
 func _draw_hand_beast(id: String, d: Dictionary, ctr: Vector2, extra_k: float, rot: float,
-		t: float, ph: float, walk: Dictionary = {}, pass_name: String = "body") -> void:
+		t: float, ph: float, walk: Dictionary = {}, pass_name: String = "body", ow := false) -> void:
 	var k := _hand_beast_k(d) * extra_k
 	var pose: Dictionary = _alive_pose(id, t)
 	var moving := absf(float(walk.get("dir", 0.0))) > 0.01
 	var lift := float(walk.get("lift", 0.0))                  # 小跳與步伐，由 _tick_hand_walk 算好
 	var flip := float(walk.get("face", 1.0))                  # 往左走就翻面，停下來維持原本的面向
 	var sway := sin(t * 1.15 + ph) * 0.0035 if not moving else sin(PI * float(walk["dist"]) / ZART.WALK_STRIDE) * 0.04
+	# 點一下抓著、還沒拉走的那隻在原地掙扎
+	var st: Dictionary = _struggle(id) if ow else ZART.STRUGGLE_REST
+	var push := (st["shift"] as Vector2) * 0.6
 	# 影子留在地面，只差一段位移；縮放、翻面、旋轉跟本體完全一樣
-	var at := ctr + (Vector2(3, 4) if pass_name == "shadow" else Vector2(0.0, -lift))
-	draw_set_transform(at, rot + sway, Vector2(k * float(pose["kx"]) * flip, k * float(pose["ky"])))
+	var at := ctr + (Vector2(3 + push.x, 4) if pass_name == "shadow" else Vector2(0.0, -lift) + push)
+	draw_set_transform(at, rot + sway + float(st["rot"]),
+		Vector2(k * float(pose["kx"]) * flip, k * float(pose["ky"])) * (st["sc"] as Vector2))
 	match pass_name:
 		"shadow":
 			ZART.draw_shadow(self, d, float(pose["t"]))
 		"dim":
 			ZART.draw_silhouette(self, d, float(pose["t"]), Color(0.55, 0.52, 0.64, 0.42))
 		_:
-			ZART.draw_portrait(self, d, float(pose["t"]))
+			ZART.draw_portrait(self, d, float(pose["t"]), ow, "open" if st["flap"] else "idle")
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
@@ -7410,6 +7833,7 @@ func paint_overlay(ci: CanvasItem) -> void:
 	var font := _get_ui_font()
 	_draw_ghost(ci, font)
 	_draw_shot_bar(ci, font)
+	_dodge_texts(font)
 	_draw_floaters(ci, font)
 	_draw_miss(ci, font)
 	_draw_sfx(ci, font)
@@ -7707,8 +8131,10 @@ func _effect_summary(d: Dictionary) -> String:
 			parts.append(_catch_summary(d))
 		_:
 			if float(d.get("bounce", 0.0)) > 0.0:
-				# 顯示實際彈回高度（board.bounce_height），不是資料裡的 bounce
-				parts.append("彈回 %d%%" % roundi(BoardScript.bounce_height(float(d["bounce"])) * 100.0))
+				# 顯示實際彈回高度，不是資料裡的 bounce：聲勢越高彈越高，寫最低～最高；吸震的不分級
+				var lo := roundi(M.height(float(d["bounce"]), 0) * 100.0)
+				var hi := roundi(M.height(float(d["bounce"]), M.LEVELS - 1) * 100.0)
+				parts.append("彈回 %d%%" % lo if lo == hi else "彈回 %d～%d%%" % [lo, hi])
 	# 啄（peck）：不分效果種類，有這個欄位就會啄（ball_mgr._peck）
 	if int(d.get("peck", 0)) > 0:
 		parts.append("啄鐵樁或設施 %d 點，沒得啄就讓附近動物再發動一次" % int(d["peck"]))
@@ -7840,26 +8266,36 @@ func _draw_ghost_beast(ci: CanvasItem) -> void:
 	var fx := maxf(absf(ghost_face), 0.15) * (-1.0 if ghost_face < 0.0 else 1.0)
 	var sc := Vector2(float(pose["kx"]) * fx, float(pose["ky"])) * ghost_k
 	var up := -float(pose["hop"]) * lerpf(HAND_HOP_K, 0.8, clampf(ghost_k, 0.0, 1.0)) - ghost_bob
+	# 掙扎疊在上面那些姿勢之上：放開的那一刻就回到原樣
+	var st: Dictionary = _struggle(id) if _ghost_ow() else ZART.STRUGGLE_REST
+	var ang := ghost_ang + float(st["rot"])
+	var push := (st["shift"] as Vector2) * maxf(ghost_k, 0.6)
+	sc *= st["sc"] as Vector2
 	# 影子：跟本體同一個輪廓，留在地面不跟著跳，走／跳的時候看得出離地
-	ci.draw_set_transform(ghost_vis + Vector2(6, 7) * ghost_k, ghost_ang, sc)
+	ci.draw_set_transform(ghost_vis + Vector2(6, 7) * ghost_k + Vector2(push.x, 0.0), ang, sc)
 	ZART.draw_shadow(ci, d, float(pose["t"]))
-	ci.draw_set_transform(ghost_vis + Vector2(0.0, up), ghost_ang, sc)
+	ci.draw_set_transform(ghost_vis + Vector2(0.0, up) + push, ang, sc)
 	if kind != "":
 		# 貼圖型動物（大象、麻雀）：直接畫自己，看得出象鼻／身體朝哪
-		ART.sprite(ci, kind, "idle", ART.sprite_width(kind, float(board.foot(id, 0).x) * G.CELL), 0.9)
+		ART.sprite(ci, kind, "open" if st["flap"] else "idle", ART.sprite_width(kind, float(board.foot(id, 0).x) * G.CELL), 0.9,
+			Vector2.ONE, Color.WHITE, d.get("sprite_eyes", {}) if _ghost_ow() else {})
 	else:
 		if String(d["shape"]) in ["field", "zone"]:
 			# 場地牌是半透明的，深色動物（企鵝）疊在夜色盤面上會看不見：先墊一層奶油底
 			ZART.draw_silhouette(ci, d, float(pose["t"]), Color(COMIC.CREAM, 0.72))
-		ZART.draw_portrait(ci, d, float(pose["t"]))
+		ZART.draw_portrait(ci, d, float(pose["t"]), _ghost_ow())
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
-# 名稱與角度小標：奶油底黑字，貼在 r 上方
+const GHOST_ARROW_OUT := 24.0   # 方向箭頭尖端離身體邊緣（掙扎、小跳會往上約 6 px，留空隙）
+const GHOST_TAG_UP := 44.0      # 名稱小標頂端在外框上方多遠：讓開方向箭頭
+
+
+# 名稱與角度小標：奶油底黑字，放在 r 上方
 func _draw_ghost_tag(ci: CanvasItem, font: Font, d: Dictionary, rot: int, r: Rect2) -> void:
 	var gl := "%s %d°" % [String(d["name"]), rot]
 	var gw := font.get_string_size(gl, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x + 12.0
-	var gr := Rect2(clampf(r.position.x, HUD_LEFT, BLOCK_AREA.end.x - gw), r.position.y - 19.0, gw, 17.0)
+	var gr := Rect2(clampf(r.position.x, HUD_LEFT, BLOCK_AREA.end.x - gw), r.position.y - GHOST_TAG_UP, gw, 17.0)
 	if gr.position.y < BLOCK_AREA.position.y:
 		gr.position.y = r.end.y + 2.0   # 貼著盤面頂端：改放下面，不碰魔王橫幅
 	ci.draw_rect(gr, COMIC.CREAM, true)
@@ -7974,7 +8410,7 @@ func _draw_ghost(ci: CanvasItem, font: Font) -> void:
 	# 方向箭頭：旋轉零件時一眼看出朝哪個方向（對稱零件也看得出來）
 	var dirv := Vector2(cos(ang - PI * 0.5), sin(ang - PI * 0.5))
 	var as_k := 1.0 - tray            # 從手牌台拉上來的途中，箭頭跟著慢慢長出來
-	var ar := short * 0.5 - 6.0
+	var ar := ZART.foot_px(d).y * 0.5 + GHOST_ARROW_OUT   # 畫在身體外面：小隻的動物臉就在中間，畫在身上會蓋住眼睛
 	var perp := Vector2(-dirv.y, dirv.x)
 	var atip := ctr + dirv * ar
 	# 黃底墨框：紅色留給「放不下」，方向箭頭不會被看成警告
@@ -8061,8 +8497,8 @@ func _block_tag_rect(font: Font, r: Rect2, text: String) -> Rect2:
 	var lo_x := BLOCK_AREA.position.x + 3.0
 	var hi_x := BLOCK_AREA.end.x - size.x - 3.0
 	var x := clampf(r.get_center().x - size.x * 0.5, lo_x, hi_x)
-	# 動物上方再留 26 px（名稱小標＋間隔），而且離指尖至少 50 px
-	var y := minf(r.position.y - 26.0, r.get_center().y - 50.0) - size.y
+	# 動物上方先讓開名稱小標與間隔，而且離指尖至少 50 px
+	var y := minf(r.position.y - GHOST_TAG_UP - 7.0, r.get_center().y - 50.0) - size.y
 	if y < top:
 		y = maxf(top, r.position.y)
 		var half := maxf(r.size.x * 0.5, 40.0) + 16.0
@@ -8294,8 +8730,8 @@ func _draw_floaters(ci: CanvasItem, font: Font) -> void:
 		var k := 1.0 - float(q["t"]) / float(q["life"])
 		var c: Color = q["c"]
 		var size := int(q["s"])
-		var pp: Vector2 = q["p"]
-		var pop := 1.0 + 0.5 * clampf((k - 0.82) / 0.18, 0.0, 1.0)
+		var pp := _text_at(font, q)
+		var pop := 1.0 if q.has("dodge") else 1.0 + 0.5 * clampf((k - 0.82) / 0.18, 0.0, 1.0)
 		COMIC.ctext(ci, font, pp.x, pp.y, String(q["text"]), int(float(size) * pop),
 			Color(c.r, c.g, c.b, clampf(k * 1.6, 0.0, 1.0)), 2.5)
 
@@ -8306,9 +8742,9 @@ func _draw_sfx(ci: CanvasItem, font: Font) -> void:
 		if k <= 0.0:
 			continue
 		var c: Color = q["c"]
-		var pp: Vector2 = q["p"]
+		var pp := _text_at(font, q)
 		var size := int(q["s"])
-		var pop := 1.0 + 0.55 * clampf((k - 0.72) / 0.28, 0.0, 1.0)
+		var pop := 1.0 if q.has("dodge") else 1.0 + 0.55 * clampf((k - 0.72) / 0.28, 0.0, 1.0)
 		COMIC.sfx(ci, font, pp, String(q["w"]), int(float(size) * pop), c,
 			float(q["r"]) * (0.9 + 0.1 * k))
 
@@ -9453,8 +9889,6 @@ func _add_float(pos: Vector2, text: String, color: Color, size: int) -> void:
 const SFX_WORDS := ["POW!", "BAM!", "ZAP!", "BONK!", "SMACK!", "BIFF!", "WHAM!"]
 
 func _add_sfx(pos: Vector2, word: String = "", color: Color = Color("#ffd23f"), size: int = 22) -> void:
-	if _time_locked():
-		return   # 固定種子：抽不抽亂數要看上一個字飄多久了，跟畫面幀有關
 	if sfx_words.size() >= 24:
 		sfx_words.remove_at(0)
 	# 太靠近剛噴出的音效字就略過，避免兩個字疊在一起看不清
@@ -9463,9 +9897,9 @@ func _add_sfx(pos: Vector2, word: String = "", color: Color = Color("#ffd23f"), 
 			return
 	var w := word
 	if w == "":
-		w = String(SFX_WORDS[randi() % SFX_WORDS.size()])
+		w = String(SFX_WORDS[fx_rng.randi() % SFX_WORDS.size()])
 	sfx_words.append({"p": pos, "w": w, "c": color, "s": size,
-		"t": 0.0, "life": 0.55, "r": randf_range(-0.22, 0.22)})
+		"t": 0.0, "life": 0.55, "r": fx_rng.randf_range(-0.22, 0.22)})
 
 
 # =====================================================================

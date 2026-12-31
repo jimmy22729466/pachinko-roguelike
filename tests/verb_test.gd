@@ -175,7 +175,7 @@ func _test_charge() -> void:
 	var face := Vector2(1, 1).normalized()
 	var b := _ball("basic", rc + face * 30.0)
 	_hit(b, ri)
-	_check("charge_front", b.linear_velocity.distance_to(face * 650.0 * BM.IMPULSE_SCALE) < 1.0, "v=%s" % b.linear_velocity)
+	_check("charge_front", b.linear_velocity.distance_to(face * 650.0 * BM.IMPULSE_SCALE * 0.85) < 1.0, "v=%s" % b.linear_velocity)
 	_kill(b)
 	var b2 := _ball("basic", rc - face * 30.0)
 	_hit(b2, ri)
@@ -198,7 +198,7 @@ func _test_charge() -> void:
 	var bc: Vector2 = board.raw_center_of(board.parts[bi])
 	var b4 := _ball("basic", bc + Vector2(0, 40))
 	_hit(b4, bi)
-	var want: Vector2 = (board.raw_center_of(board.parts[ai]) - b4.position).normalized() * 620.0 * BM.IMPULSE_SCALE
+	var want: Vector2 = (board.raw_center_of(board.parts[ai]) - b4.position).normalized() * 620.0 * BM.IMPULSE_SCALE * 0.85
 	_check("charge_seek", b4.linear_velocity.distance_to(want) < 1.0, "v=%s want=%s" % [b4.linear_velocity, want])
 	_kill(b4)
 
@@ -779,7 +779,9 @@ func _test_sky() -> void:
 	_hit(b3, li)
 	_hit(b3, pa)
 	var c2: int = game.score.combo
-	await get_tree().create_timer(0.55).timeout
+	for k in 66:   # 這裡關掉了 ball_mgr 的逐幀邏輯，規則時鐘要自己推
+		bm.step_n += 1
+		await get_tree().physics_frame
 	var c3: int = game.score.combo
 	_check("sky_echo_roar", c3 > c2 and c2 > 3, "c2=%d c3=%d" % [c2, c3])
 	_kill(b3)

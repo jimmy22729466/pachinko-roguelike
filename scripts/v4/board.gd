@@ -11,23 +11,15 @@ extends Node2D
 const DB = preload("res://scripts/v4/part_db.gd")
 const G = preload("res://scripts/v4/geom.gd")
 const PG = preload("res://scripts/v4/part_geom.gd")
+const M = preload("res://scripts/v4/momentum.gd")   # 衝勁數值表：彈回高度與推力分級
 
 const ROTOR_OMEGA := 2.0
 
 var parts: Array = []
-# v4.57：動物本體的反彈係數全域放大（小豬撞動物彈得更高）；牆壁與底盤不變
-# v4.82：彈回高度（落下高度的幾成，落差 500 px 實測）只分兩級：資料 bounce ≥ BOUNCE_HIGH_AT 是「很彈」，其餘一律 BOUNCE_BASE；
-# 低於 BOUNCE_SOFT_AT 的是專門吸力道的（吸震墊），照資料值不彈
-const BOUNCE_BASE := 0.80        # v4.84：0.75 → 0.80
-const BOUNCE_HIGH := 0.95
-const BOUNCE_HIGH_AT := 0.85
-const BOUNCE_SOFT_AT := 0.30
+# 彈回高度與固定推力的分級、數值都在 momentum.gd（零件分級 × 小豬的聲勢級）。
+# 物理材質固定寫第 M.BASE_LV 級；小豬是別的級數時，碰撞後由 ball_mgr._bounce_step 照比例修正
 const SIDE_WALL_BOUNCE := G.SIDE_WALL_BOUNCE
 const BOUNCE_FULL := 0.985     # 材質彈性 1.0 時實測的彈回高度（少掉的是空氣阻力）
-# v4.85 固定推力：小豬碰到會碰撞的零件，沿碰撞法線離開的速度至少有這麼快（不夠才補，本來就彈得快的不加）。
-# 分級跟彈回高度同一條線：很彈的推得大力，吸震墊（低於 BOUNCE_SOFT_AT）不推。實際套用在 ball_mgr._push_late
-const PUSH_BASE := 300.0 * G.BALL_SPEED   # 約可彈起 42 px
-const PUSH_HIGH := 420.0 * G.BALL_SPEED   # 約可彈起 82 px
 # 底部終點站每格的基本倍率（v4.56，每關由 game 以關卡種子排列；空陣列＝全部 ×1）
 var slot_muls: Array = []
 # 被園方封條封住的終點站格子（v4.59，只在魔王關；slot 索引 → true）
@@ -35,7 +27,7 @@ var slot_seals: Dictionary = {}
 var occ: Array = [{}, {}, {}]
 var bodies: Dictionary = {}
 var rotors: Array = []
-var test_ms := -1.0   # 測試關的擺動時鐘（test_tools 每步寫入）；負數＝正常遊戲，用系統時鐘
+var step_n := 0   # 擺動時鐘：累計物理步數（遊戲時間），跟著加速、頓幀一起變快變慢
 # 起始圓釘的耐久：一般球 -1、刀珠 -2，破掉就消失（舊的木箱路障已合併進來）
 const PEG_HP := 4
 
@@ -164,7 +156,7 @@ func _push_free(pos: Vector2, d: Dictionary, rot: int, layer: int, ignore: int, 
 	for p in parts:
 		if not alive(p) or int(p["idx"]) == ignore or int(p["layer"]) != layer:
 			continue
-		var oc := center_of(p)
+		var oc := raw_center_of(p)
 		if oc.distance_to(pos) > FREE_NEAR:
 			continue
 		var pd: Dictionary = DB.def(String(p["id"]))
@@ -226,7 +218,7 @@ func free_check(id: String, rot: int, pos: Vector2, ignore := -1, bans: Array = 
 	for p in parts:
 		if not alive(p) or int(p["idx"]) == ignore or int(p["layer"]) != layer:
 			continue
-		var oc := center_of(p)
+		var oc := raw_center_of(p)
 		if oc.distance_to(pos) > FREE_NEAR:
 			continue
 		var pd: Dictionary = DB.def(String(p["id"]))
@@ -544,6 +536,7 @@ func seed_in(cx: int, cy: int, w: int, h: int, mask: Array = []) -> bool:
 	return false
 
 
+# rect_of／center_of 含擊退、滑行的視覺位移：只給繪製與特效；規則一律用 raw_rect_of／raw_center_of
 func rect_of(p: Dictionary) -> Rect2:
 	var r := raw_rect_of(p)
 	r.position += p.get("off", Vector2.ZERO)
@@ -737,7 +730,7 @@ func scramble_animals(skip_idx := -1, seed_value := 0) -> Array:
 		var d: Dictionary = DB.def(String(p["id"]))
 		if String(d.get("shape", "")) == "zone" or String(d.get("eff", "")) == "pocket":
 			continue
-		var from: Vector2 = center_of(p)
+		var from: Vector2 = center_of(p)   # 只給滑行殘影用：從現在畫出來的位置滑過去
 		var o_cx := int(p["cx"])
 		var o_cy := int(p["cy"])
 		var o_rot := int(p["rot"])
@@ -755,7 +748,7 @@ func scramble_animals(skip_idx := -1, seed_value := 0) -> Array:
 		if ok:
 			if not p.has("home"):
 				p["home"] = {"cx": o_cx, "cy": o_cy, "rot": o_rot}
-			moved.append({"idx": idx, "id": String(p["id"]), "from": from, "to": center_of(p)})
+			moved.append({"idx": idx, "id": String(p["id"]), "from": from, "to": raw_center_of(p)})
 	return moved
 
 
@@ -833,18 +826,9 @@ func _free_body(idx: int) -> void:
 		rotors.remove_at(i)
 
 
-# 資料 bounce 對應的彈回高度比例（見 BOUNCE_BASE／BOUNCE_HIGH）
+# 資料 bounce 對應的彈回高度比例（第 M.BASE_LV 級，說明視窗也顯示這個）
 static func bounce_height(b: float) -> float:
-	if b < BOUNCE_SOFT_AT:
-		return b * b
-	return BOUNCE_HIGH if b >= BOUNCE_HIGH_AT else BOUNCE_BASE
-
-
-# 資料 bounce 對應的固定推力（最低離開速度，px/s；0＝不推）
-static func push_speed(b: float) -> float:
-	if b < BOUNCE_SOFT_AT:
-		return 0.0
-	return PUSH_HIGH if b >= BOUNCE_HIGH_AT else PUSH_BASE
+	return M.base_height(b)
 
 
 # 物理材質要填的彈性：彈回高度跟反彈速度的平方成正比
@@ -1011,7 +995,10 @@ func spot_free(at: Vector2, r: float, skip: int) -> bool:
 
 
 func _physics_process(delta: float) -> void:
-	var t := (float(Time.get_ticks_msec()) if test_ms < 0.0 else test_ms) * 0.001
+	if absf(delta - M.STEP) < 0.00001:
+		delta = M.STEP   # 跟 ball_mgr 一樣：速率不同時引擎給的 delta 差在最後一位
+	step_n += 1
+	var t := float(step_n) * M.STEP
 	for idx in rotors:
 		if not bodies.has(idx):
 			continue

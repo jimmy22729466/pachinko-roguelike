@@ -24,6 +24,9 @@ one section per version. Read the section for whatever system you touch.
     Collider and drawing must use the same size source: `rotor` and `arc` use the data size (`DB.def` w/h), not the rotated footprint, so any angle matches what is drawn.
   - `board.gd`: grid occupancy, part bodies, seed pegs, frame, spotlight boost, pockets.
   - `ball_mgr.gd`: ball lifecycle, collisions, field effects, stuck rescue, settlement, trails, path recording.
+  - `momentum.gd`: every "momentum" number (v7.9): relay → game rate, shot hype → level 0–4 → bounce height, minimum push speed, throw strength, hit-stop, squash.
+    Read them through its functions so the test-mode overrides apply.
+  - `impact_fx.gd`: level-4 radial blur and impact lines (the only blur allowed by the art style).
   - `states.gd`: the 5 pig states (`slime wet fishy volt heavy`): timers plus reversible side effects, no scoring.
   - `score_mgr.gd`, `deck_mgr.gd`: relay (combo × `relay_mul`), hype and multipliers; draw / discard / reshuffle.
   - `ball_db.gd`: ball types (`TYPES`, `SPECIALS`).
@@ -51,6 +54,7 @@ one section per version. Read the section for whatever system you touch.
   (cached as meta `beff`) and reads its numbers with `BDB.param(id, key, default)`; never branch on a ball id.
   Don't special-case them in `board` or drawing code.
   All balls share `BALL_MASS` (0.70) and the default physics material (v4.41, restored in v4.78): a ball type must not change speed or bounciness, so don't add per-type `mass`/`mat_bounce`/`bounce`/`friction`.
+  Momentum (v7.9) applies to every ball type alike: relay changes only the game rate, a pig's own shot hype sets its bounce level.
   Pig states (`states.gd`) may change speed, gravity or mass temporarily, and must restore them when they expire.
 - **Grid density:** `G.GS = 2`. Part data uses design cells; `DB.def()` multiplies `w,h` by `GS` (board is 28×41 cells,
   `CELL = 610/30`). Anything placed or scattered on the grid (pegs, coins, ban zones, arc-blocked area) must scale by `GS`.
@@ -68,6 +72,9 @@ one section per version. Read the section for whatever system you touch.
   Physics, occupancy and pocket checks use `raw_rect_of/raw_center_of`. `rect_of/center_of` include the visual knockback offset.
 - **Launch rail is guided, not simulated:** the ball is frozen and moved along a precomputed polyline, then released tangentially.
   The first ball has zero spin, so its trajectory is deterministic. Don't turn the rail back into pure physics.
+- **Time (v7.9):** `game.gd` `_apply_time()` is the only writer of `Engine.time_scale` and the physics tick rate; every step stays 1/120 game second, so speed never changes the path.
+  Register slow motion or hit-stop with `time_fx_add(name, mul, real_seconds)`. Rules count physics steps, never the system clock; pure display timers use `real_delta()`.
+- **Knockback, squash, `> <` eyes and struggling are display only:** rules read `raw_center_of/raw_rect_of`, and display randomness uses `fx_rng`.
 - **Physics callbacks:** never add or remove nodes inside `body_entered` and similar callbacks. Use `call_deferred`.
 - **Anti-explosion caps:** keep them when you change scoring. They are: one effect per part per ball (peacock 2), ≤70 hits per ball, ≤96 hits per shot (including splits),
   ≤2 split depths, ≤6 balls, effect-chain depth ≤3 (`TRIGGER_DEPTH`), limited pocket re-entry per ball (`reentry`),
@@ -113,6 +120,9 @@ godot --headless --fixed-fps 120 --path . "res://tests/consume_test.tscn"
 
 # Ball-type regression (expect RESULT OK; seeded fingerprints must stay identical across refactors)
 godot --headless --fixed-fps 120 --path . "res://tests/ball_type_test.tscn"
+
+# Momentum and hit feedback (expect RESULT OK); before/after stats: tests/momentum_sim.tscn (one CSV line per shot)
+godot --headless --fixed-fps 120 --path . "res://tests/momentum_test.tscn"   # also impact_test
 
 # Screenshot scenes (need a display; write to shots/)
 godot --path . "res://tests/shots5.tscn"      # main UI set

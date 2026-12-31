@@ -20,6 +20,14 @@ const STEEL := Color("#4d4a5c")
 const SHADOW := Color(0.06, 0.05, 0.08, 0.42)
 
 
+# 整個設施的外加變形（被撞時壓扁，game._begin_part 設定），平常是單位矩陣
+static var base := Transform2D.IDENTITY
+
+
+static func _pt(ci: CanvasItem, pos := Vector2.ZERO, rot := 0.0) -> void:
+	ci.draw_set_transform_matrix(base * Transform2D(rot, pos))
+
+
 # 盤面上的一個設施（board 零件）。live：柵欄現在還電得到場上的小豬（電不到就不跳電弧）
 static func draw(ci: CanvasItem, board, p: Dictionary, d: Dictionary, t: float, font: Font, live: bool = true) -> void:
 	match String(d["eff"]):
@@ -76,9 +84,9 @@ static func _fence(ci: CanvasItem, board, p: Dictionary, d: Dictionary, t: float
 	var half := PG.bar_half(d)
 	var rad := PG.bar_radius(d)
 	var body := Rect2(-half - rad, -rad, 2.0 * (half + rad), 2.0 * rad)
-	ci.draw_set_transform(ctr + Vector2(6, 6), a)
+	_pt(ci, ctr + Vector2(6, 6), a)
 	ci.draw_rect(body.grow(3.0), SHADOW, true)
-	ci.draw_set_transform(ctr, a)
+	_pt(ci, ctr, a)
 	ci.draw_rect(body.grow(3.5), INK, true)
 	# 中段：上下兩條電線夾著警示斜紋
 	var mid := Rect2(-half + rad * 0.6, -rad * 0.62, 2.0 * half - rad * 1.2, rad * 1.24)
@@ -104,7 +112,7 @@ static func _fence(ci: CanvasItem, board, p: Dictionary, d: Dictionary, t: float
 		# 節奏用不含擊退位移的中心算：剛被撞到時本體在抖，雜湊差一點點就會亂閃
 		var home: Vector2 = board.raw_center_of(p)
 		_idle_arc(ci, half, rad, idle_phase(home, t), -1.0 if cos(a) >= 0.0 else 1.0, hash01(home.x, home.y))
-	ci.draw_set_transform(Vector2.ZERO)
+	_pt(ci)
 	hp_pips(ci, ctr + Vector2(0, maxf(rad, absf(sin(a)) * half) + 9.0), p)
 
 
@@ -221,9 +229,9 @@ static func _pad(ci: CanvasItem, board, p: Dictionary, d: Dictionary) -> void:
 	var half := PG.bar_half(d)
 	var rad := PG.bar_radius(d)
 	var body := Rect2(-half - rad, -rad, 2.0 * (half + rad), 2.0 * rad)
-	ci.draw_set_transform(ctr + Vector2(6, 6), a)
+	_pt(ci, ctr + Vector2(6, 6), a)
 	ci.draw_rect(body.grow(3.0), SHADOW, true)
-	ci.draw_set_transform(ctr, a)
+	_pt(ci, ctr, a)
 	ci.draw_rect(body.grow(3.5), INK, true)
 	ci.draw_rect(body, RED_DK, true)
 	# 上緣一條軟墊（亮一點的紅），表示「這面會吸震」
@@ -237,7 +245,7 @@ static func _pad(ci: CanvasItem, board, p: Dictionary, d: Dictionary) -> void:
 		var cap := Rect2(Vector2(sx * (half + rad) - (rad * 0.9 if sx > 0 else 0.0), -rad), Vector2(rad * 0.9, 2.0 * rad))
 		stripes(ci, cap, 4.0)
 		ci.draw_rect(cap, INK, false, 2.0)
-	ci.draw_set_transform(Vector2.ZERO)
+	_pt(ci)
 	hp_pips(ci, ctr + Vector2(0, maxf(rad, absf(sin(a)) * half) + 9.0), p)
 
 

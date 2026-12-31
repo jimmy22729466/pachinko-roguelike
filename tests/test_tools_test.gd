@@ -6,6 +6,7 @@ extends Node
 
 const DB = preload("res://scripts/v4/part_db.gd")
 const G = preload("res://scripts/v4/geom.gd")
+const M = preload("res://scripts/v4/momentum.gd")
 const BDB = preload("res://scripts/v4/ball_db.gd")
 const RDB = preload("res://scripts/v4/relic_db.gd")
 const STATES = preload("res://scripts/v4/states.gd")
@@ -28,6 +29,7 @@ func _ready() -> void:
 	await _test_drop()
 	await _test_repeat()
 	await _test_time()
+	await _test_feel()
 	_test_board()
 	_test_levels()
 	await _test_relics()
@@ -105,8 +107,8 @@ func _until_build(limit := 6000) -> void:
 
 
 func _test_off_by_default() -> void:
-	_check("off_default", game.tools == null and game.time_base == 1.0 and game.balls.test_step == -1
-		and game.board.test_ms == -1.0 and game._btn_at(Vector2(24, 680)) == "", "")
+	_check("off_default", game.tools == null and game.time_base == 1.0 and not M.has_ov()
+		and game._btn_at(Vector2(24, 680)) == "", "")
 
 
 # 面板開合、分頁、按鈕大小、點擊不穿透
@@ -323,23 +325,23 @@ func _test_time() -> void:
 	_check("time_speeds", bad_s == "", bad_s)
 	# 頓幀與微子彈時間乘在倍速上，結束回到倍速
 	t.set_speed(0.5)
+	M.set_ov("rate_lock", 1.0)   # 接力速率另外在 momentum_test 測
 	t.drop(Vector2(300, 260), Vector2.ZERO)
 	game._hit_stop(0.05)
 	var hs := Engine.time_scale
-	await get_tree().create_timer(0.2, true, false, true).timeout
-	OS.delay_msec(60)
-	await _frames(2)
+	await _frames(40)   # 每幀 1/120 秒
 	var after := Engine.time_scale
-	_check("time_hit_stop", is_equal_approx(hs, game.HIT_STOP_SCALE * 0.5) and is_equal_approx(after, 0.5), "%.3f→%.3f" % [hs, after])
+	_check("time_hit_stop", is_equal_approx(hs, M.STOP_MUL * 0.5) and is_equal_approx(after, 0.5), "%.3f→%.3f" % [hs, after])
 	game._slowmo()
 	var sm := Engine.time_scale
 	t.set_speed(2.0)   # 慢動作進行中換倍速
 	var sm2 := Engine.time_scale
-	await get_tree().create_timer(0.5, true, false, true).timeout
+	await _frames(60)
 	_check("time_slowmo", is_equal_approx(sm, 0.1) and is_equal_approx(sm2, 0.4) and is_equal_approx(Engine.time_scale, 2.0)
 		and not game.slowmo_on, "%.2f %.2f→%.2f" % [sm, sm2, Engine.time_scale])
 	t.act("recall")
 	t.set_speed(1.0)
+	M.clear_ov()
 
 
 func _alive(f: Callable) -> int:
@@ -494,7 +496,7 @@ func _test_info() -> void:
 	t.clear_animals()
 
 
-# 事件字串開頭的「3.30秒」是照真實時間算的，2 倍速播放時會差 0.01 秒（路線與分數仍要完全一樣）
+# 事件字串開頭的「3.30秒」：這一投結束那筆在畫面幀才記，不同速率下會差 0.01 秒（路線與分數仍要完全一樣）
 func _no_time(lines: Array) -> Array:
 	var out: Array = []
 	for s in lines:
@@ -545,7 +547,7 @@ func _test_seed() -> void:
 	var a: Array = await _path_of_shot(SEED_POWER)
 	var b: Array = await _path_of_shot(SEED_POWER)
 	var d2: Array = await _path_of_shot(SEED_POWER)
-	_check("seed_repro_later", d2 == a, "分數 %s" % d2[1])
+	_check("seed_repro_later", d2[0] == a[0] and d2[1] == a[1] and _no_time(d2[2]) == _no_time(a[2]), "分數 %s" % d2[1])
 	t.set_speed(2.0)
 	var c: Array = await _path_of_shot(SEED_POWER)
 	t.set_speed(1.0)
@@ -554,7 +556,7 @@ func _test_seed() -> void:
 			if a[2][i] != b[2][i]:
 				print("  第一次：%s\n  第二次：%s" % [a[2][i], b[2][i]])
 				break
-	_check("seed_repro", a == b and (a[2] as Array).size() > 12 and game.board.rotors.size() > 0,
+	_check("seed_repro", a[0] == b[0] and a[1] == b[1] and _no_time(a[2]) == _no_time(b[2]) and (a[2] as Array).size() > 12 and game.board.rotors.size() > 0,
 		"盤面 %d 隻　分數 %s／%s　事件 %d 筆" % [n, a[1], b[1], (a[2] as Array).size()])
 	# 換種子結果要不同：某一條路線可能剛好擲不出差別，所以每個種子各打三種力道，
 	# 任兩個種子的整串路線與事件都不能一樣
@@ -583,7 +585,7 @@ func _test_seed() -> void:
 	game._hit_stop(0.05)
 	for i in 5:
 		game._note_reaction()
-	_check("seed_no_slow", Engine.time_scale == 1.0 and not game.slowmo_on, "")
+	_check("seed_no_slow", is_equal_approx(Engine.time_scale, game.time_rate) and game.time_fx.is_empty(), "")
 	t.act("recall")
 	seed(1)
 	var r0 := randi()
@@ -612,9 +614,65 @@ func _mess() -> void:
 	t.act("body")
 	t.act("data")
 	t.act("log")
+	t.act("level:4")
+	t.act("mul:-")
 	t.act("drop")
 	t.open = true
 	t.drop(Vector2(300, 400), Vector2.ZERO)
+
+
+# 衝勁頁：鎖定、調整、還原、疊加資訊；沒有固定種子時第一下就能看到第 4 級停頓與模糊
+func _test_feel() -> void:
+	_tap("page:feel")
+	_tap("rate:1.40")
+	_tap("level:4")
+	_check("feel_lock", is_equal_approx(M.rate(0.0), 1.4) and M.level(0.0) == 4, "")
+	_tap("rate:-1")
+	_tap("level:-1")
+	_check("feel_unlock", not M.has_ov(), "")
+	for id in ["tune:rate_min:-", "tune:rate_max:+", "tune:height0:-", "tune:height4:+", "mul:-", "mul:-", "push:+", "push:+"]:
+		_tap(id)
+	_check("feel_tune", is_equal_approx(M.rate(0.0), 0.8) and is_equal_approx(M.rate(99.0), 1.45) and is_equal_approx(M.height(0.7, 0), 0.63)
+		and is_equal_approx(M.height(0.7, 4), 0.94) and is_equal_approx(M.ov("level_mul"), 0.5)
+		and M.level(9.0) == 0 and M.level(10.0) == 1 and M.level(150.0) == 4 and is_equal_approx(M.push(0.7, 4), 1950.0), "%.2f %.2f %.2f" % [M.rate(0.0), M.rate(99.0), M.ov("level_mul")])
+	for i in 40:
+		t.act("tune:rate_min:+")
+		t.act("tune:height0:+")
+	var hi: bool = M.ov("rate_min") <= M.ov("rate_max") and M.ov("height0") <= M.ov("height4")
+	for i in 40:
+		t.act("tune:rate_max:-")
+		t.act("mul:-")
+	_check("feel_limits", hi and M.ov("rate_max") >= M.ov("rate_min") and is_equal_approx(M.ov("level_mul"), 0.1), "")
+	_tap("feel0")
+	_check("feel_reset", not M.has_ov() and is_equal_approx(M.rate(0.0), 0.85) and M.level(50.0) == 2 and M.level(49.0) == 1 and is_equal_approx(M.push(0.7, 4), 1300.0), "")
+	# 提示：固定種子時這一頁多一顆關種子的鈕
+	t.seeded = true
+	var tip: bool = t.items().any(func(it): return String(it["id"]) == "seed")
+	_tap("seed")
+	_check("feel_seed_hint", tip and not t.seeded, "")
+	# 鎖第 4 級，從大象正上方放下：第一下就停頓、模糊、最扁
+	var idx: int = game.board.place("elephant", 10, 20, 0)
+	_tap("level:4")
+	t.drop(game.board.raw_center_of(game.board.parts[idx]) - Vector2(0, 220), Vector2(0, 600))
+	var blur := false
+	var used := 0.0
+	for i in 200:
+		await get_tree().process_frame
+		blur = blur or game.impact_fx.visible
+		used = game.stop_used
+	_check("feel_play4", blur and used > 0.13, "停 %.2f 秒" % used)
+	if _ball() != null:
+		_ball().set_meta("raw", 45.0)
+		t.act("level:-1")
+		var s1: String = t.level_text(_ball())
+		_ball().set_meta("raw", 60.0)
+		_check("feel_info", s1.contains("第 1 級") and s1.contains("／50") and t.level_text(_ball()).contains("第 2 級")
+			and t.momentum_text().contains("停頓"), s1 + "｜" + t.momentum_text())
+	t.act("recall")
+	game.board.remove_idx(idx)
+	M.clear_ov()
+	_tap("page:info")
+	_tap("open")
 
 
 # 關掉測試關：開新局、所有設定還原、存檔留著；慢動作與暫停進行中關掉也不殘留
@@ -640,7 +698,7 @@ func _test_restore() -> void:
 		and not t.show_log and not t.paused and t.last.is_empty() and t.log_lines.is_empty(), "")
 	_check("off_run", not game.test_mode and game.state == "build" and game.level == 1 and game.balls_max == 5
 		and game.coin_total == 0 and game.relics.is_empty() and game.cur_ball_type() == "basic" and game.balls.alive_count() == 0
-		and game.balls.test_step == -1 and game.board.test_ms == -1.0 and game.score.region_pts.is_empty(), "")
+		and not M.has_ov() and game.score.region_pts.is_empty(), "")
 	_check("off_same_level", _snap() == plain and game.hand.map(func(h): return h["id"]) == hand0 and game.coins.size() == coins0, "")
 	_check("off_saves_kept", not (t.saves[0] as Dictionary).is_empty(), "")
 	await get_tree().create_timer(0.5, true, false, true).timeout
@@ -653,11 +711,9 @@ func _test_restore() -> void:
 	_check("off_input", game._btn_at(t.TAB_BTN.get_center()) == "" and not t.press(Vector2(300, 500)), "")
 	var sc := Engine.time_scale
 	game._hit_stop(0.05)
-	_check("off_hit_stop", game.state != "flying" or Engine.time_scale == game.HIT_STOP_SCALE, "%.2f" % sc)
-	await get_tree().create_timer(0.3, true, false, true).timeout
-	OS.delay_msec(100)
-	await _frames(2)
-	_check("off_hit_stop_end", Engine.time_scale == 1.0, "")
+	_check("off_hit_stop", game.state != "flying" or Engine.time_scale <= M.STOP_MUL * 1.4 + 0.01, "%.2f→%.2f" % [sc, Engine.time_scale])
+	await _frames(40)
+	_check("off_hit_stop_end", absf(Engine.time_scale - game.time_rate) < 0.005 and Engine.time_scale >= 0.85, "%.3f" % Engine.time_scale)
 	# 沒用過固定種子就不動全域亂數；用過的要重新打亂
 	seed(77)
 	var r0 := [randi(), randi()]

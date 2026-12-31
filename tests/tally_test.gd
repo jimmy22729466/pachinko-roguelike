@@ -250,12 +250,12 @@ func _test_time_scale() -> void:
 	game.target = float(game._shot_final()["shot"]) * 5.0
 	while game.state != "tally":
 		await get_tree().process_frame
-	Engine.time_scale = 0.3
+	game.time_fx_add("test", 0.3, 60.0)
 	var real := 0.0
 	while game.state == "tally":
 		await get_tree().process_frame
 		real += get_process_delta_time() / 0.3
-	Engine.time_scale = 1.0
+	game.time_fx_end("test")
 	_check("time_scale", real > 4.8 and real < 5.6, "%.2f 秒" % real)
 
 

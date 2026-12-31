@@ -4,7 +4,7 @@ extends Node
 #   godot --headless --fixed-fps 120 --path . "res://tests/energy_probe.tscn" -- runs=4
 # 只印數字不判對錯；調初速、重力、彈性時前後各跑一次對照。高度跟 BALL_SPEED 無關，可以直接比。
 # 可彈高＝撞後往上的速度夠飛多高（不管途中又撞到什麼）；實際彈起＝到下一次撞擊前升了多少；往上彈的＝可彈高至少一顆小豬半徑。
-# 撞擊數用模擬時間去抖（遊戲內的 HIT_COOLDOWN_MS 是真實時間，headless 跑得快會少算）。
+# 撞擊數用模擬時間去抖（跟遊戲內的 HIT_COOLDOWN_MS 一樣是遊戲時間）。
 
 const DB = preload("res://scripts/v4/part_db.gd")
 const G = preload("res://scripts/v4/geom.gd")

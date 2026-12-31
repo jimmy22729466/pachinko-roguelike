@@ -122,6 +122,51 @@ static func step_curve(dist: float, jumpy: bool) -> float:
 	return absf(sin(PI * dist / (HOP_STRIDE if jumpy else WALK_STRIDE)))
 
 
+# ---------- 被抓起來的掙扎 ----------
+# 猛掙幾下 → 喘一口氣 → 再掙；剛抓起來最用力，過幾秒力氣小一點但不會停。純顯示、沒有亂數：
+# 每隻的快慢與先後照 id 分散，體型（設計格）大的慢而重、小的快而急。
+# held＝已經抓了幾秒（負數＝沒抓著）。回傳疊在原本姿勢上的 rot（弧度）、shift（px）、sc（倍率）、
+# force 0..1 現在多用力（喘氣時 0）、flap 這一瞬間張翅
+const STRUGGLE_ROT := 0.165         # 最多歪約 9.5°
+const STRUGGLE_LIFT := 6.0          # 往上掙的高度
+const STRUGGLE_SIDE := 3.0
+const STRUGGLE_STRETCH := 0.10
+const STRUGGLE_REST := {"rot": 0.0, "shift": Vector2.ZERO, "sc": Vector2.ONE, "force": 0.0, "flap": false}
+
+
+static func struggle(id: String, d: Dictionary, held: float) -> Dictionary:
+	if held < 0.0:
+		return STRUGGLE_REST
+	var area := float(maxi(1, int(d.get("w", 1)) * int(d.get("h", 1)) / (G.GS * G.GS)))
+	var big := clampf((area - 1.0) / 5.0, 0.0, 1.0)
+	var h := absi(hash(id))
+	var own := 0.88 + 0.24 * float(h % 97) / 96.0
+	var on := lerpf(0.62, 0.95, big) * own           # 掙扎多久
+	var gap := lerpf(0.34, 0.55, big) / own          # 喘多久
+	var n := int(held / (on + gap))
+	var u := held - float(n) * (on + gap)
+	if u >= on:
+		# 喘氣：身體一脹一縮，頭尾接回原狀
+		var v := (u - on) / gap
+		var puff := sin(TAU * 2.0 * v) * sin(PI * v) * 0.035
+		return STRUGGLE_REST.merged({"sc": Vector2(1.0 + puff, 1.0 - puff)}, true)
+	var b := u / on
+	var tired := lerpf(1.0, 0.6, smoothstep(0.5, 5.0, held))
+	var force := smoothstep(0.0, 0.10, b) * (1.0 - smoothstep(0.62, 1.0, b)) * tired
+	force *= [1.0, 0.8, 0.92][(n + h) % 3] if n > 0 else 1.0     # 每一輪力氣不太一樣
+	var w := TAU * lerpf(5.6, 3.0, big) * own * u * (1.0 - 0.18 * b)   # 越掙越慢
+	var side := 1.0 if (n + h / 7) % 2 == 0 else -1.0
+	var wag := (sin(w) + 0.28 * sin(w * 2.3)) / 1.2 * side
+	var yank := maxf(0.0, sin(w * 0.5 + 0.6))
+	var st := sin(w * 0.5 + 0.6) * STRUGGLE_STRETCH * force
+	return {
+		"rot": clampf(wag * force, -1.0, 1.0) * STRUGGLE_ROT * lerpf(1.0, 0.75, big),
+		"shift": Vector2(cos(w) * STRUGGLE_SIDE * side, -yank * STRUGGLE_LIFT) * force,
+		"sc": Vector2(1.0 - st * 0.8, 1.0 + st),
+		"force": force, "flap": force > 0.2 and sin(w) > 0.0,
+	}
+
+
 # 介面動畫用的 delta：扣掉慢動作與測試倍速，跟繪圖用的真實時間同一個時鐘
 static func ui_delta(delta: float) -> float:
 	return delta / Engine.time_scale if Engine.time_scale > 0.0 else delta
@@ -184,8 +229,8 @@ static func draw_shadow(ci: CanvasItem, d: Dictionary, t: float) -> void:
 	draw_silhouette(ci, d, t, SHADOW)
 
 
-# 畫一隻動物本體（中心在原點，不含影子，影子見 draw_shadow）。dim＝被選取時的其他動物壓暗由呼叫端的 modulate 負責，這裡不動顏色。
-static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float) -> void:
+# 畫一隻動物本體（中心在原點，不含影子，影子見 draw_shadow）。ow＝啾啾眼（被抓起來）。state＝貼圖型用哪張圖。dim＝被選取時的其他動物壓暗由呼叫端的 modulate 負責，這裡不動顏色。
+static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float, ow := false, state := "idle") -> void:
 	var look: Dictionary = d.get("look", {})
 	var col: Color = d.get("color", Color("#c9cede"))
 	var shape := String(d.get("shape", "circle"))
@@ -195,7 +240,8 @@ static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float) -> void:
 
 	# 貼圖型：手繪圖（待機圖）
 	if sk != "":
-		ART.sprite(ci, sk, "idle", ART.sprite_width(sk, f.x))
+		ART.sprite(ci, sk, state, ART.sprite_width(sk, f.x), 1.0, Vector2.ONE, Color.WHITE,
+			d.get("sprite_eyes", {}) if ow else {})
 		return
 
 	match shape:
@@ -205,38 +251,38 @@ static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float) -> void:
 			COMIC.poly(ci, pts, col, 4.0)
 			ci.draw_circle(Vector2(-fr * 0.42, -fr * 0.46), fr * 0.16, COMIC.CREAM)
 			_capsule_fade(ci, pts, col)
-			ART.front(ci, look, Vector2.ZERO, fr, col)
+			ART.front(ci, look, Vector2.ZERO, fr, col, ow)
 		"poly":
 			var pp := PG.poly_points(d, Vector2.ZERO, 0)
 			ART.back(ci, look, Vector2.ZERO, fr, col, t)
 			COMIC.poly(ci, pp, col, 4.0)
-			ART.front(ci, look, Vector2.ZERO, fr, col)
+			ART.front(ci, look, Vector2.ZERO, fr, col, ow, true)
 		"arc":
 			var g := PG.arc_points(d, Vector2.ZERO, 0, 14)
 			var loop: PackedVector2Array = g["loop"]
 			ART.back(ci, look, Vector2.ZERO, fr, col, t)
 			COMIC.poly(ci, loop, col, 4.0)
-			ART.front(ci, look, Vector2.ZERO, fr, col)
+			ART.front(ci, look, Vector2.ZERO, fr, col, ow, true)
 		"rotor":
-			_rotor(ci, d, col, look, fr, t)
+			_rotor(ci, d, col, look, fr, t, ow)
 		"field":
 			_plate(ci, f, Color(col.r, col.g, col.b, 0.26), col)
 			if int(look.get("flock", 0)) > 0:
 				ART.flock(ci, look, Vector2(-f.x * 0.30, 0), Vector2(f.x * 0.30, 0),
-					String(d.get("region", "sky")), t, minf(f.x, f.y) * 0.16)
+					String(d.get("region", "sky")), t, minf(f.x, f.y) * 0.16, ow)
 			ART.back(ci, look, Vector2.ZERO, fr, col, t)
-			ART.front(ci, look, Vector2.ZERO, fr, col)
+			ART.front(ci, look, Vector2.ZERO, fr, col, ow)
 		"zone":
 			_plate(ci, f, Color(col.r, col.g, col.b, 0.55), col)
 			ci.draw_circle(Vector2(0, f.y * 0.18), minf(f.x, f.y) * 0.26, Color(0.05, 0.04, 0.10, 0.55))
 			ART.back(ci, look, Vector2.ZERO, fr, col, t)
-			ART.front(ci, look, Vector2(0, -f.y * 0.10), fr, col)
+			ART.front(ci, look, Vector2(0, -f.y * 0.10), fr, col, ow)
 		_:
 			var r := maxf(8.0, float(d.get("r", 20.0)))
 			ART.back(ci, look, Vector2.ZERO, r, col, t)
 			COMIC.disc(ci, Vector2.ZERO, r, col, 4.0)
 			ci.draw_circle(Vector2(-r * 0.42, -r * 0.46), r * 0.18, COMIC.CREAM)
-			ART.front(ci, look, Vector2.ZERO, r, col)
+			ART.front(ci, look, Vector2.ZERO, r, col, ow)
 
 
 # 長條型：靠兩端加一點內縮陰影，膠囊看起來有厚度
@@ -264,7 +310,7 @@ static func _plate(ci: CanvasItem, f: Vector2, fill: Color, edge: Color) -> void
 			ci.draw_line(c, c + Vector2(0, -sy * 5.0), COMIC.INK, 2.0)
 
 
-static func _rotor(ci: CanvasItem, d: Dictionary, col: Color, look: Dictionary, fr: float, t: float) -> void:
+static func _rotor(ci: CanvasItem, d: Dictionary, col: Color, look: Dictionary, fr: float, t: float, ow := false) -> void:
 	var rr := maxf(10.0, PG.rotor_radius(d))
 	var hh := maxf(6.0, PG.rotor_height(d))
 	COMIC.disc(ci, Vector2.ZERO, rr, col.lightened(0.10), 4.0)
@@ -275,4 +321,4 @@ static func _rotor(ci: CanvasItem, d: Dictionary, col: Color, look: Dictionary, 
 	COMIC.disc(ci, Vector2.ZERO, rr * 0.30, COMIC.INK, 0.0)
 	ci.draw_circle(Vector2(0, -hh * 0.1), maxf(6.0, fr * 0.7), col)
 	ART.back(ci, look, Vector2(0, -hh * 0.1), fr * 0.9, col, t)
-	ART.front(ci, look, Vector2(0, -hh * 0.1), fr * 0.9, col)
+	ART.front(ci, look, Vector2(0, -hh * 0.1), fr * 0.9, col, ow)

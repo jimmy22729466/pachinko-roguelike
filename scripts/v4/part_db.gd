@@ -23,6 +23,7 @@ extends RefCounted
 #   regions 可放區域清單（v4.70）：填了就是多區域動物，例如 ["land","sea"]；region 仍要填主要區域
 #   lore   故事（圖鑑顯示的加入理由，照 STORY.md 第 6 節）
 #   look   外觀特徵         眼睛、嘴喙、耳朵、刺、殼…（由 animal_art.gd 繪製）
+#   sprite_eyes 貼圖型動物的眼睛位置：啾啾眼要蓋掉原本的眼睛（格式見 animal_art.sprite）
 #   wild   場地物件         不是卡片：不進商店、圖鑑、牌庫
 #   dp     派遣點耗費（v4.53）擺上機台要花的派遣點；沒填就依稀有度：common 1／rare 2／epic、legend 3。
 #          注意 cost 是補給站價格，兩個欄位不要混用
@@ -66,6 +67,9 @@ const PARTS := {
 		"rarity": "common", "cost": 40, "dp": 1,
 		"color": Color("#c99a6b"),
 		"sprite": "sparrow",
+		"sprite_eyes": {"skin": Color("#d59d70"), "size": 0.050,
+			"idle": [Vector3(-0.130, -0.198, 0.021), Vector3(0.132, -0.199, 0.021)],
+			"open": [Vector3(-0.116, -0.198, 0.021), Vector3(0.147, -0.199, 0.021)]},
 		"look": {"eyes": "dot", "beak": "short", "wings": true},
 		"desc": "成群結隊的麻雀（群居）：+10 聲勢、接力 +1，盤面上每多一隻麻雀，每隻再約 +5 聲勢（最多算 8 隻）。",
 		"lore": "「我們最便宜，所以被釘最多根。」",
@@ -251,6 +255,9 @@ const PARTS := {
 		"color": Color("#9aa7b8"),
 		"look": {"eyes": "dot", "ears": "round", "trunk": true},
 		"sprite": "elephant",
+		"sprite_eyes": {"skin": Color("#a9a9a9"), "size": 0.050,
+			"idle": [Vector3(-0.127, 0.271, 0.021), Vector3(0.184, 0.273, 0.021)],
+			"fire": [Vector3(-0.139, 0.263, 0.031), Vector3(0.173, 0.261, 0.031)]},
 		"desc": "象鼻吸球的大象（3×2）：小豬撞上就被吸進象鼻，停半拍再朝象鼻方向噴出去（旋轉 0° 朝上）。+24 聲勢、接力 +2。\n連動：撞上象鼻的當下，象鼻前方 1.5 格內的鐵樁直接震碎。",
 		"lore": "被逼著用鼻子替遊客噴水拍照，現在鼻子指向哪，小豬就飛向哪",
 	},

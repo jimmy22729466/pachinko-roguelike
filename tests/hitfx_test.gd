@@ -5,7 +5,7 @@ extends Node2D
 
 const DB = preload("res://scripts/v4/part_db.gd")
 const BDB = preload("res://scripts/v4/ball_db.gd")
-const OUT := "C:/Users/User/Doubao/chats/2026-12-14/new-chat/pachinko-roguelike/shots/"
+const OUT := "res://shots/"
 
 var vp: SubViewport
 var game: Node2D

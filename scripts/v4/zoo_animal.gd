@@ -80,6 +80,8 @@ func setup(animal_id: String, data: Dictionary, at: Vector2, k: float, area: Rec
 
 
 var _seed_offset := 0.0
+var held_t := 0.0                          # 已經抓在手上幾秒
+var _strug: Dictionary = ZART.STRUGGLE_REST   # 現在的掙扎姿勢
 
 
 func hit_radius() -> float:
@@ -143,6 +145,7 @@ func set_park(r: Rect2) -> void:
 # ---------------------------------------------------------------- 抓起／放下
 func grab(at: Vector2) -> void:
 	grabbed = true
+	held_t = 0.0
 	state = "held"
 	hold_target = at
 	frozen = false
@@ -156,6 +159,7 @@ func drag_to(at: Vector2) -> void:
 # 放下：inside＝在自己棲地裡（就留在那）；否則慢慢跑回自己的家
 func drop(at: Vector2, inside: bool) -> void:
 	grabbed = false
+	_strug = ZART.STRUGGLE_REST
 	hold_target = at
 	if inside:
 		position = _clamp_in(at)
@@ -176,12 +180,13 @@ func _process(raw_delta: float) -> void:
 	var delta := ZART.ui_delta(raw_delta)
 	t += delta
 	breathe = sin(t * breathe_hz + _seed_offset)
-	# 抓起時整個人在手上抖；放下後角度慢慢回正
+	# 抓起時在手上掙扎（跟擺放時同一套 ZooArt.struggle）；放下後角度慢慢回正
 	if grabbed:
-		var jit := Vector2(sin(t * 17.0) * 3.2, cos(t * 13.0) * 3.6)
-		position = position.lerp(hold_target + jit, minf(1.0, delta * 16.0))
-		rotation = sin(t * 13.0) * 0.20 + sin(t * 7.3) * 0.07
-		bob = absf(sin(t * 12.0)) * 5.0
+		held_t += delta
+		position = position.lerp(hold_target, minf(1.0, delta * 16.0))
+		_strug = ZART.struggle(id, d, held_t)
+		rotation = float(_strug["rot"])
+		bob = 0.0
 		_apply()
 		queue_redraw()
 		return
@@ -246,10 +251,8 @@ func _step_bob() -> float:
 
 
 func _apply() -> void:
-	# 呼吸：橫向微縮、縱向微拉（Squash & Stretch 的待機版）；被抓時抖得更大
+	# 呼吸：橫向微縮、縱向微拉（Squash & Stretch 的待機版）
 	var s := 0.030 if not frozen else 0.055
-	if grabbed:
-		s = 0.095
 	var kx := base_k * (1.0 + breathe * s * 0.6) * (float(face) if face != 0 else 1.0)
 	var ky := base_k * (1.0 - breathe * s)
 	if selected:
@@ -303,6 +306,7 @@ func paint_shadow(ci: CanvasItem) -> void:
 
 
 func _draw() -> void:
-	draw_set_transform(Vector2(0, -bob - (6.0 if grabbed else 0.0)), 0.0, _squash)
-	ZART.draw_portrait(self, d, t)
+	var at := Vector2(0, -bob - (6.0 if grabbed else 0.0)) + (_strug["shift"] as Vector2)
+	draw_set_transform(at, 0.0, _squash * (_strug["sc"] as Vector2))
+	ZART.draw_portrait(self, d, t, grabbed, "open" if _strug["flap"] else "idle")
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)

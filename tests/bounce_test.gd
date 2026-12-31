@@ -2,13 +2,20 @@ extends Node
 
 # v4.79 彈回高度（headless，真的盤面＋真的小豬）：從動物正上方 500 px 放下，量第一次彈回多高
 #   godot --headless --fixed-fps 120 --path . "res://tests/bounce_test.tscn"
-#   水獺 0.55、刺蝟 0.72、犰狳 0.80 → 80%，青蛙 0.88 → 95%（v4.84）；左右牆正面撞剩 70% 速度（容許 ±2%）；所有球種結果相同
+#   height_*  關掉逐幀邏輯只看物理材質（＝第 2 級）：水獺、刺蝟、犰狳 80%，青蛙 91%；所有球種相同
+#   lv*_*     開著逐幀邏輯、小豬在第 0～4 級：一般／很彈／鐵樁／吸震墊的彈回高度照 momentum.gd 的表（容許 ±3 個百分點）
+#   左右牆正面撞剩 70% 速度（容許 ±2%），第 0 級與第 4 級相同
 
 const G = preload("res://scripts/v4/geom.gd")
 const DB = preload("res://scripts/v4/part_db.gd")
 const BDB = preload("res://scripts/v4/ball_db.gd")
+const M = preload("res://scripts/v4/momentum.gd")
 const DROP := 500.0
-const WANT := {"otter": 0.80, "hedgehog": 0.80, "armadillo": 0.80, "frog": 0.95}
+const WANT := {"otter": 0.80, "hedgehog": 0.80, "armadillo": 0.80, "frog": 0.91}
+# 規格表（刻意寫死，不讀 momentum.gd）
+const LV_RAW := [-20.0, 22.0, 60.0, 160.0, 700.0]   # 碰到的那一下會先加聲勢（青蛙超過 20），加完要留在同一級
+const LV_WANT := {"armadillo": [0.65, 0.73, 0.80, 0.87, 0.92], "hedgehog": [0.65, 0.73, 0.80, 0.87, 0.92],
+	"stone": [0.65, 0.73, 0.80, 0.87, 0.92], "frog": [0.80, 0.86, 0.91, 0.95, 0.97], "pad": [0.01, 0.01, 0.01, 0.01, 0.01]}
 
 var game: Node2D = null
 var fails := 0
@@ -20,22 +27,27 @@ func _check(name: String, ok: bool, info: String = "") -> void:
 	print("CHECK %s %s %s" % [name, "OK" if ok else "FAIL", info])
 
 
-# 關掉 ball_mgr 的逐幀邏輯與碰撞效果，只留物理
-func _drop(id: String, btype: String) -> float:
+# lv < 0：關掉 ball_mgr 的逐幀邏輯與碰撞效果，只留物理；lv 0～4：逐幀邏輯照跑，小豬帶著那一級的聲勢
+func _drop(id: String, btype: String, lv := -1) -> float:
 	game.board.reset()
 	var idx := -1
+	if bool(DB.def(id).get("wild", false)):
+		idx = game.board.place_hazard(id, 10, 30, 0) if bool(DB.def(id).get("hazard", false)) else game.board.place_seed(id, 10, 30)
 	for row in range(G.ROWS - 1, -1, -1):
-		if game.board.can_place(id, 10, row, game.board.foot(id, 0).x, game.board.foot(id, 0).y):
+		if idx < 0 and game.board.can_place(id, 10, row, game.board.foot(id, 0).x, game.board.foot(id, 0).y):
 			idx = game.board.place(id, 10, row, 0)
-			break
 	if idx < 0:
 		return -1.0
 	var ctr: Vector2 = game.board.raw_center_of(game.board.parts[idx])
 	await get_tree().physics_frame
 	await get_tree().physics_frame
 	var b: RigidBody2D = game.balls.spawn(ctr + Vector2(0, -DROP), Vector2.ZERO, BDB.tint(btype), 0, {}, btype)
-	for c in b.body_entered.get_connections():
-		b.body_entered.disconnect(c["callable"])
+	if lv < 0:
+		for c in b.body_entered.get_connections():
+			b.body_entered.disconnect(c["callable"])
+	else:
+		b.set_meta("raw", LV_RAW[lv])
+		b.set_meta("used", {idx: true})   # 動物效果關掉，只看彈力
 	var y0 := b.position.y
 	var low := y0
 	var top := INF
@@ -118,6 +130,25 @@ func _ready() -> void:
 		var h: float = await _drop(id, "basic")
 		_check("height_" + String(id), absf(h - float(WANT[id])) <= 0.02,
 			"bounce=%.2f h=%.3f want=%.2f" % [float(DB.def(id)["bounce"]), h, float(WANT[id])])
+	game.balls.set_physics_process(true)
+	for id in LV_WANT:
+		for lv in 5:
+			var hl: float = await _drop(id, "basic", lv)
+			_check("lv%d_%s" % [lv, id], absf(hl - float(LV_WANT[id][lv])) <= 0.03, "h=%.3f want=%.2f" % [hl, float(LV_WANT[id][lv])])
+	for lv in [0, 4]:
+		var bw: RigidBody2D = game.balls.spawn(Vector2(340.0, 500.0), Vector2(-900.0, 0.0), BDB.tint("basic"), 0, {}, "basic")
+		bw.gravity_scale = 0.0
+		bw.set_meta("raw", LV_RAW[lv])
+		var vb := 0.0
+		for f in 120:
+			await get_tree().physics_frame
+			if bw.linear_velocity.x > 0.0:
+				break
+			vb = absf(bw.linear_velocity.x)
+		_check("lv%d_wall" % lv, absf(bw.linear_velocity.x / vb - 0.70) <= 0.02, "keep=%.3f" % (bw.linear_velocity.x / vb))
+		game.balls.balls.erase(bw)
+		bw.free()
+	game.balls.set_physics_process(false)
 	var lo := INF
 	var hi := -INF
 	for t in ["basic"] + BDB.SPECIALS:
@@ -128,7 +159,7 @@ func _ready() -> void:
 		hi = maxf(hi, h2)
 	_check("same_for_all_balls", hi - lo < 0.01, "%.3f..%.3f" % [lo, hi])
 	# 說明視窗寫的要跟實際彈回高度一致
-	for tip in [["armadillo", "彈回 80%"], ["stone", "彈回 80%"], ["snake", "彈回 95%"], ["pad", "幾乎不彈"]]:
+	for tip in [["armadillo", "彈回 65～92%"], ["stone", "彈回 65～92%"], ["snake", "彈回 80～97%"], ["pad", "幾乎不彈"]]:
 		var txt: String = game._effect_summary(DB.def(tip[0]))
 		_check("tip_" + String(tip[0]), txt.contains(tip[1]) and not txt.contains("反彈 0"), txt)
 	for sx in [-1.0, 1.0]:

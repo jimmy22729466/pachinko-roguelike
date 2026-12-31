@@ -5,11 +5,12 @@ extends Node
 #   godot --headless --fixed-fps 120 --path . "res://tests/push_test.tscn" -- sweep=1 # 另外逐隻動物列表（只印數字）
 #   rest_*   小豬靜置貼在零件正上方 → 以該級速度離開；slow_* 慢慢落下（15 px）一樣
 #   side_*   從側面慢慢碰上（無重力）→ 沿法線被推開
-#   fast_*   500 px 高落下 → 彈回高度跟 v4.84 一樣（80%／95%），推力沒有加進快撞
+#   以上都用第 2 級的小豬；push_lv*_* 是第 0～4 級 × 一般／很彈／吸震墊
+#   fast_*   高處落下 → 彈回高度照第 2 級（80%／91%），推力沒有加進快撞
 #   flat_* / nest_*  平躺的長條、兩隻動物（或動物與側牆）之間：4 秒內離開、不沒收，一次救援都不用
 #   trap_*   會卡住小豬、要靠救援的凹槽（TRAPS）：救援方向是隨機的，所以各跑 TRAP_N 次看比例——
 #            每次都要有結果（離開或沒收）、救援不超過 2 次、至少 TRAP_FREE 的比例離開。
-#            亂數每次重設種子；撞擊冷卻看真實時間，同一個種子的結果仍可能略有不同，所以不能只看一次
+#            亂數每次重設種子；單一種子的結果有偶然性，所以不能只看一次
 #   again_*  連續撞同一個東西，第 2 次起不推；中間撞過牆、別的零件就恢復。分裂、接住、搬動、索引重用各一項
 #   rescue_* 卡住最多救援 2 次，再卡住就沒收
 # 動物效果先標成「已觸發」，只量推力本身。
@@ -20,6 +21,10 @@ const BDB = preload("res://scripts/v4/ball_db.gd")
 const GRAV := 980.0 * G.BALL_GRAVITY
 # 麻雀（靠左牆）與孔雀之間的縫 42 px，比小豬（50 px）窄：正中央放下會卡約 2.9 秒才救援
 const TRAPS := {"trap_sky": [["sparrow", 1, 12], ["peacock", 5, 11]]}
+# 規格表（刻意寫死，不讀 momentum.gd）
+const LV_RAW := [-20.0, 22.0, 60.0, 160.0, 700.0]   # 碰到的那一下會先加聲勢（青蛙超過 20）、要留在同一級
+const LV_PUSH := {"armadillo": [420.0, 560.0, 760.0, 1000.0, 1300.0], "frog": [560.0, 740.0, 980.0, 1220.0, 1450.0],
+	"pad": [0.0, 0.0, 0.0, 0.0, 0.0]}
 const TRAP_N := 24
 const TRAP_FREE := 0.6   # 實測 0.88～1.0（看用哪批種子）
 
@@ -75,11 +80,18 @@ func _touch(x: float, from_y: float) -> Vector2:
 	return Vector2(x, from_y + 600.0 * r[0])
 
 
-func _ball(pos: Vector2, vel := Vector2.ZERO, btype := "basic") -> RigidBody2D:
+# 撞柵欄會扣 40 聲勢：量柵欄時先補上，扣完才還在同一級
+func _has_fence() -> bool:
+	return board.parts.any(func(p): return board.alive(p) and String(p["id"]) == "fence")
+
+
+func _ball(pos: Vector2, vel := Vector2.ZERO, btype := "basic", lv := 2) -> RigidBody2D:
 	var used := {}
 	for p in board.parts:
 		used[int(p["idx"])] = true
-	return bm.spawn(pos, vel, BDB.tint(btype), 0, used, btype)
+	var b: RigidBody2D = bm.spawn(pos, vel, BDB.tint(btype), 0, used, btype)
+	b.set_meta("raw", LV_RAW[lv] + (40.0 if _has_fence() else 0.0))
+	return b
 
 
 func _kill(b) -> void:
@@ -134,9 +146,8 @@ func _ready() -> void:
 		await _sweep()
 		get_tree().quit()
 		return
-	var consts: Dictionary = (board.get_script() as GDScript).get_script_constant_map()
-	var lo := float(consts.get("PUSH_BASE", 300.0 * G.BALL_SPEED))
-	var hi := float(consts.get("PUSH_HIGH", 420.0 * G.BALL_SPEED))
+	var lo: float = LV_PUSH["armadillo"][2]
+	var hi: float = LV_PUSH["frog"][2]
 	var got := {}
 	for row in [["armadillo", lo], ["hedgehog", lo], ["otter", lo], ["stone", lo], ["fence", lo], ["camera", lo],
 			["frog", hi], ["bat", hi], ["pad", 0.0]]:
@@ -168,6 +179,20 @@ func _ready() -> void:
 	_check("high_pushes_harder", float(got["frogrest"]) > float(got["armadillorest"]) * 1.2,
 		"%.0f > %.0f" % [float(got["frogrest"]), float(got["armadillorest"])])
 
+	# 各聲勢級（量到的是下一步的速度，少了一步重力約 19 px/s）
+	for id in LV_PUSH:
+		for lv in 5:
+			board.reset()
+			var il := _place_any(id)
+			await _settle_board()
+			var cl: Vector2 = board.raw_center_of(board.parts[il])
+			var bl: RigidBody2D = _ball(_touch(cl.x, cl.y - 200.0), Vector2.ZERO, "basic", lv)
+			var ol: Dictionary = await _watch(bl, Vector2.UP, 0.4)
+			_kill(bl)
+			var wl: float = LV_PUSH[id][lv]
+			var vl := float(ol["vmax"])
+			_check("push_lv%d_%s" % [lv, id], absf(vl - wl) <= 22.0 if wl > 0.0 else vl < 60.0, "離開速度=%.0f（%.0f）" % [vl, wl])
+
 	# 所有球種同一個推力
 	var a0 := INF
 	var a1 := -INF
@@ -184,7 +209,7 @@ func _ready() -> void:
 	_check("same_for_all_balls", a1 - a0 < 12.0 and a0 > 200.0, "%.0f..%.0f" % [a0, a1])
 
 	# 快撞：彈回高度不變（逐幀邏輯開著）
-	for row in [["armadillo", 0.80], ["stone", 0.80], ["fence", 0.80], ["frog", 0.95], ["pad", 0.01]]:
+	for row in [["armadillo", 0.80], ["stone", 0.80], ["fence", 0.80], ["frog", 0.91], ["pad", 0.01]]:
 		board.reset()
 		var i3 := _place_any(String(row[0]))
 		_hp_full()
@@ -351,9 +376,11 @@ func _test_again(lo: float) -> void:
 		await get_tree().physics_frame
 	v2 = await _bump(b, at_h, IN, Vector2.RIGHT)
 	_check("again_after_catch", held and not bm.is_held(b) and pushed.call(v1) and plain.call(v2), "接住前=%.0f 放開後=%.0f" % [v1, v2])
-	# 分裂出來的小豬從空白記錄開始，原本那隻的記錄不變
+	# 分裂出來的小豬從空白記錄開始（聲勢也從 0＝第 0 級），原本那隻的記錄不變
 	bm._split(b)
 	var kid: RigidBody2D = bm.balls[bm.balls.size() - 1]
+	var kid_lv0: bool = bm.ball_level(kid) == 0 and bm.ball_level(b) == 2
+	kid.set_meta("raw", LV_RAW[2])
 	kid.gravity_scale = 0.0
 	_move(b, Vector2(300.0, 200.0))
 	b.linear_velocity = Vector2.ZERO
@@ -361,7 +388,7 @@ func _test_again(lo: float) -> void:
 	var is_kid := kid != b
 	_kill(kid)
 	v2 = await _bump(b, at_h, IN, Vector2.RIGHT)
-	_check("again_split", is_kid and pushed.call(v1) and plain.call(v2), "分身=%.0f 本尊=%.0f" % [v1, v2])
+	_check("again_split", is_kid and kid_lv0 and pushed.call(v1) and plain.call(v2), "分身=%.0f 本尊=%.0f" % [v1, v2])
 	# 動物搬走：還是同一隻
 	var moved: bool = board.move_to(h, 6, int(pa["cy"]), 0)
 	await _settle_board()
@@ -411,6 +438,7 @@ func _test_rescue() -> void:
 			break
 		n = maxi(n, int(b.get_meta("nudge")))
 		b.linear_velocity = Vector2.ZERO
+		b.set_meta("stk", 0.0)   # 只測靜止救援：位移停滯的脫困（_anchor_stuck）會把次數歸零，兩套混在一起結果看亂數
 	_check("rescue_max_2", n == 2 and sec > 0.0 and game.miss_total == miss0 + 1, "救援 %d 次，%.2f 秒沒收" % [n, sec])
 
 

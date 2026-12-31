@@ -887,7 +887,7 @@ func _test_v467() -> void:
 	be.freeze = false
 	bm._catch_late(be, ei, DB.def("elephant"))
 	var hold: Dictionary = be.get_meta("hold", {})
-	var want_v: float = float(DB.def("elephant")["throw"]) * float(bm.IMPULSE_SCALE) * 1.15
+	var want_v: float = float(DB.def("elephant")["throw"]) * float(bm.IMPULSE_SCALE) * 0.85 * 1.15   # 0.85＝第 0 聲勢級
 	_check("hoof_speed", absf((hold.get("vel", Vector2.ZERO) as Vector2).length() - want_v) < 1.0
 		and int(hold.get("combo", 0)) == int(DB.def("elephant").get("throw_combo", 0)) + 3, "want=%.0f hold=%s" % [want_v, str(hold)])
 	_kill(be)
@@ -897,7 +897,7 @@ func _test_v467() -> void:
 	br.freeze = false
 	game.score.combo = 0
 	bm._part_effect(br, board.parts[ri], DB.def("rhino"), ri)
-	_check("hoof_rhino", game.score.combo == 3 and absf(br.linear_velocity.length() - float(DB.def("rhino")["kick"]) * float(bm.IMPULSE_SCALE) * 1.15) < 1.0,
+	_check("hoof_rhino", game.score.combo == 3 and absf(br.linear_velocity.length() - float(DB.def("rhino")["kick"]) * float(bm.IMPULSE_SCALE) * 0.85 * 1.15) < 1.0,
 		"v=%.0f combo=%d" % [br.linear_velocity.length(), game.score.combo])
 	_kill(br)
 	_set_relics([])

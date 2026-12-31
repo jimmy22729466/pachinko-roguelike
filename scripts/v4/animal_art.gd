@@ -11,6 +11,9 @@ extends RefCounted
 # 全部是平塗＋墨紫黑粗邊，不做漸層與柔光；座標以 ctr 為中心、r 為本體半徑等比縮放，
 # 所以同一份 look 在盤面、手牌圖示與圖鑑都能用。新增動物只要寫 look，不必改這支檔案以外的繪圖程式。
 #
+# 表情（ow＝true）：眼睛換成緊閉的「> <」（被小豬撞到、被玩家抓起來）。所有眼睛都經過 squint()，
+# 沒有眼睛的特徵照舊；貼圖型動物由資料欄位 sprite_eyes 指定眼睛位置，在 sprite() 蓋掉再畫。
+#
 # look 欄位：
 #   eyes: "dot" | "big" | "sleepy"   beak: "short" | "long" | "hook"
 #   ears: "round" | "long" | "pointy" | "tuft"
@@ -24,6 +27,24 @@ const INK := Color("#17142b")
 const CREAM := Color("#f6f4fb")
 const BEAK := Color("#ffb13d")
 const HORN := Color("#efe6cf")
+
+# ---------- 啾啾眼 ----------
+# 一隻緊閉的眼：尖端朝 fwd 的「>」。h＝半寬，w＝線寬，skin＝底下的身體底色（太深或 halo＝true 就先墊一圈奶油色，墨線才看得到）
+static func squint(ci: CanvasItem, c: Vector2, fwd: Vector2, h: float, w: float, skin: Color, alpha := 1.0,
+		halo := false) -> void:
+	var nv := Vector2(-fwd.y, fwd.x)
+	var tip := c + fwd * h * 0.8
+	var ends := [c - fwd * h * 0.8 + nv * h * 0.75, c - fwd * h * 0.8 - nv * h * 0.75]
+	var passes := [[INK, w]]
+	if halo or skin.get_luminance() < 0.42:
+		passes.push_front([CREAM, w + 2.6])
+	for q in passes:
+		var col := Color(q[0], alpha)
+		for e in ends:
+			ci.draw_line(e, tip, col, q[1])
+			ci.draw_circle(e, float(q[1]) * 0.5, col)
+		ci.draw_circle(tip, float(q[1]) * 0.5, col)
+
 
 # ---------- 貼圖型動物（v4.76）：大象用兩張手繪圖，待機／噴射 ----------
 # 兩張圖是同一套裁切映射（角色中心 x、腳底 y 對齊），所以直接疊在同一個框裡不會跳位。
@@ -43,12 +64,16 @@ static func _tex(kind: String) -> Texture2D:
 
 
 # 在「目前這個 draw 變換」的原點畫貼圖型動物，w＝畫面上要幾像素寬（會等比縮放）
-# state：大象 idle／fire；麻雀 idle（收翅）／open（張翅）／hit（被打到）
+# state：大象 idle／fire；麻雀 idle（收翅）／open（張翅）／hit（被打到，圖裡本來就是「> <」）
+# ow_eyes：要畫「> <」時給零件的 sprite_eyes：skin 身體底色、size 半寬、各 state 的眼睛 Vector3(x, y, 蓋掉的半徑)，
+#   都以畫布寬＝1、中心＝原點；沒列到的 state 不蓋
 static func sprite(ci: CanvasItem, kind: String, state: String, w: float,
-		alpha: float = 1.0, squash: Vector2 = Vector2.ONE, tint: Color = Color.WHITE) -> void:
+		alpha: float = 1.0, squash: Vector2 = Vector2.ONE, tint: Color = Color.WHITE,
+		ow_eyes: Dictionary = {}) -> void:
 	# tint 給近黑色就是影子：同一張圖的透明輪廓，形狀一定跟本體一樣
 	var t: Texture2D = _tex("%s_%s" % [kind, state])
 	if t == null:
+		state = "idle"   # 沒有這張圖：連眼睛位置也照待機圖
 		t = _tex("%s_idle" % kind)
 	if t == null:
 		return
@@ -56,6 +81,16 @@ static func sprite(ci: CanvasItem, kind: String, state: String, w: float,
 	var hx := SPRITE_BOX * 0.5 * s * squash.x
 	var hy := SPRITE_BOX * 0.5 * s * squash.y
 	ci.draw_texture_rect(t, Rect2(-hx, -hy, hx * 2.0, hy * 2.0), false, Color(tint, alpha))
+	var full := Vector2(hx, hy) * 2.0
+	for e in ow_eyes.get(state, []):
+		var skin: Color = ow_eyes["skin"]
+		var at := Vector2(e.x, e.y)
+		var cover := disc_loop(at, e.z, 20)
+		for i in cover.size():
+			cover[i] *= full
+		ci.draw_colored_polygon(cover, Color(skin, alpha))
+		var h := float(ow_eyes["size"]) * w
+		squint(ci, (at + Vector2(0, -0.012)) * full, Vector2(-signf(e.x), 0), h, maxf(2.0, h * 0.42), skin, alpha)
 
 
 # 貼圖不透明部分的輪廓（中心在原點、畫布寬＝1）：給「有沒有點到牠」用
@@ -283,7 +318,9 @@ static func flap_time(step: int) -> float:
 
 
 # ---------- 本體上面 ----------
-static func front(ci: CanvasItem, look: Dictionary, ctr: Vector2, r: float, col: Color) -> void:
+# ow＝啾啾眼；halo＝眼睛可能畫到身體外面（三角形、弧形的肖像），「> <」一律墊奶油色
+static func front(ci: CanvasItem, look: Dictionary, ctr: Vector2, r: float, col: Color, ow := false,
+		halo := false) -> void:
 	if look.is_empty():
 		return
 	# 殼紋（畫在眼睛下面）
@@ -318,9 +355,29 @@ static func front(ci: CanvasItem, look: Dictionary, ctr: Vector2, r: float, col:
 	if es != "":
 		var ey := -r * 0.18 if not look.has("beak") else -r * 0.28
 		var ex := r * 0.36
+		if ow:
+			# 臉很小時也留得下看得懂的「> <」，兩隻眼往外讓一點、不黏成一個叉
+			var h := maxf(r * 0.24, 3.4)
+			var lw := maxf(2.0, r * 0.10)
+			ex = maxf(ex, h * 0.8 + lw * 0.5 + 1.2)
+			# 讓開疊在臉中間的特徵：角與大鼻頭往兩邊、長嘴往上
+			if bool(look.get("horn", false)):
+				ex += r * 0.20
+			if bool(look.get("nostrils", false)):
+				ex += r * 0.30
+			if bool(look.get("snout", false)):
+				ey = minf(ey, -r * 0.08 - h * 0.75 - lw)
+			for sx in [-1.0, 1.0]:
+				var at := ctr + Vector2(sx * ex, ey)
+				if look.has("shell"):   # 殼紋穿過眼睛會看不懂：先用身體底色蓋掉那一塊
+					ci.draw_circle(at, h * 1.15, col)
+				squint(ci, at, Vector2(-sx, 0), h, lw, col, 1.0, halo)
+			es = ""
 		for sx in [-1.0, 1.0]:
 			var ep := ctr + Vector2(sx * ex, ey)
 			match es:
+				"":
+					pass
 				"big":
 					COMIC.disc(ci, ep, r * 0.32, Color("#ffd23f"), 2.5)
 					ci.draw_circle(ep, r * 0.16, INK)
@@ -400,7 +457,8 @@ static func facing(ci: CanvasItem, look: Dictionary, ctr: Vector2, dir: Vector2,
 
 # ---------- 群體剪影（雁群、魚群） ----------
 # kind：天空的鳥畫成 V 字小鳥，海裡的畫成小魚；dir 為行進方向
-static func flock(ci: CanvasItem, look: Dictionary, a: Vector2, b: Vector2, region: String, t: float, size: float) -> void:
+static func flock(ci: CanvasItem, look: Dictionary, a: Vector2, b: Vector2, region: String, t: float, size: float,
+		ow := false) -> void:
 	var n := int(look.get("flock", 0))
 	if n <= 0:
 		return
@@ -415,7 +473,10 @@ static func flock(ci: CanvasItem, look: Dictionary, a: Vector2, b: Vector2, regi
 			COMIC.poly(ci, body, Color("#c9d6e6"), 2.0)
 			COMIC.poly(ci, PackedVector2Array([q - dir * size * 0.5, q - dir * size * 1.1 + nrm * size * 0.5,
 				q - dir * size * 1.1 - nrm * size * 0.5]), Color("#c9d6e6"), 2.0)
-			ci.draw_circle(q + dir * size * 0.45, size * 0.12, INK)
+			if ow:   # 側面只有一隻眼：一個「>」
+				squint(ci, q + dir * size * 0.32, dir, maxf(size * 0.24, 2.6), maxf(1.6, size * 0.12), Color("#c9d6e6"))
+			else:
+				ci.draw_circle(q + dir * size * 0.45, size * 0.12, INK)
 		else:
 			var flap := sin(t * FLOCK_WING_RATE + float(k) * 1.7) * size * 0.25
 			var w0 := q - dir * size * 0.5 + nrm * size * 0.9 + nrm * flap
@@ -426,14 +487,18 @@ static func flock(ci: CanvasItem, look: Dictionary, a: Vector2, b: Vector2, regi
 
 
 # ---------- 洞口動物（蛤蜊、海星、電鰻、鯨魚）：畫在結算杯上 ----------
-static func pocket(ci: CanvasItem, d: Dictionary, r: Rect2, t: float) -> void:
+static func pocket(ci: CanvasItem, d: Dictionary, r: Rect2, t: float, ow := false) -> void:
 	var c := r.get_center() + Vector2(0, -r.size.y * 0.5 - 2.0)
 	var col: Color = d["color"]
 	match String(d.get("eff", "")):
 		"pocket_copy":
 			COMIC.poly(ci, COMIC.star(c, 15.0, 6.5, 5), Color("#ff9a5c"), 2.5)
-			ci.draw_circle(c + Vector2(-3, -2), 1.8, INK)
-			ci.draw_circle(c + Vector2(3, -2), 1.8, INK)
+			if ow:
+				for sx in [-1.0, 1.0]:
+					squint(ci, c + Vector2(sx * 4.2, -1), Vector2(-sx, 0), 3.0, 1.8, Color("#ff9a5c"))
+			else:
+				ci.draw_circle(c + Vector2(-3, -2), 1.8, INK)
+				ci.draw_circle(c + Vector2(3, -2), 1.8, INK)
 		"pocket_chain":
 			# 電鰻：一條鋸齒閃電身體
 			var z := PackedVector2Array()
@@ -441,8 +506,12 @@ static func pocket(ci: CanvasItem, d: Dictionary, r: Rect2, t: float) -> void:
 				z.append(c + Vector2(-r.size.x * 0.36 + r.size.x * 0.12 * float(k), (5.0 if k % 2 == 0 else -5.0)))
 			ci.draw_polyline(z, INK, 7.0)
 			ci.draw_polyline(z, Color("#ffe14d"), 3.5)
-			ci.draw_circle(z[z.size() - 1], 4.5, INK)
-			ci.draw_circle(z[z.size() - 1], 1.5, CREAM)
+			if ow:   # 頭鼓起來才放得下一個「>」
+				COMIC.disc(ci, z[z.size() - 1], 5.5, Color("#ffe14d"), 2.0)
+				squint(ci, z[z.size() - 1], Vector2.RIGHT, 3.2, 2.0, Color("#ffe14d"))
+			else:
+				ci.draw_circle(z[z.size() - 1], 4.5, INK)
+				ci.draw_circle(z[z.size() - 1], 1.5, CREAM)
 		_:
 			if bool(d.get("look", {}).get("fins", false)):
 				# 鯨魚：杯子兩側尾鰭＋噴水
