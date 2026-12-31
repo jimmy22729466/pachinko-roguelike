@@ -1,6 +1,6 @@
 extends Node2D
 
-# 算式條截圖（接力 × 聲勢 ＝ 這投分數）：一般飛行、還沒接到、援軍多隻、魔王關管理費、大數字、結算、收起後
+# 算式條截圖（接力 × 聲勢 ＝ 碰撞總分）：一般飛行、還沒接到、援軍多隻、魔王關管理費、大數字、結算、收起後
 #   godot --path <proj> res://tests/eq_shot.tscn -- [out=資料夾]
 
 const RDB = preload("res://scripts/v4/relic_db.gd")

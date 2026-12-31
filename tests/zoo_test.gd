@@ -116,13 +116,13 @@ func _ready() -> void:
 	zoo._press(zoo._cell_rect(0).get_center())
 	_check("zoo_list_click_card", zoo.card_open and zoo.sel_id == first, "sel=%s want=%s" % [zoo.sel_id, first])
 
-	# ⑦ 走動：跑 3 秒模擬，位置必須留在他自己的棲地裡、且真的有動
+	# ⑦ 走動：跑 10 秒模擬（節奏放慢、停頓拉長後，4 秒內大多還站著），位置必須留在他自己的棲地裡、且真的有動
 	zoo.close_card()
 	zoo._press(Vector2(zoo.TOG.get_center().x - 40.0, zoo.TOG.get_center().y))
 	var start: Array = []
 	for node in zoo.animals:
 		start.append((node as Node2D).position)
-	for i in 240:
+	for i in 600:
 		for node in zoo.animals:
 			node._process(1.0 / 60.0)
 	var moved := 0

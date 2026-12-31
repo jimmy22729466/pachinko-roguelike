@@ -9,7 +9,7 @@
 
 ### Requirement: 畫面狀態集合
 系統 SHALL 以單一字串 `state` 表示目前畫面，合法值為：`prologue`（序章）、`select`（選派系封面）、`codex`（陣線名冊）、
-`build`（擺盤）、`aim`（彈射器蓄力）、`flying`（小豬飛行）、`settle`（單投結算）、`levelclear`（解放）、`loot`（魔王戰利品）、
+`build`（擺盤）、`aim`（彈射器蓄力）、`flying`（小豬飛行）、`settle`（小豬全部離場、等待結算）、`tally`（結算演出）、`levelclear`（解放）、`loot`（魔王戰利品）、
 `shop`（地下補給站）、`over`（起義失敗）、`clear`（全破）。畫布為 720×1430 直式。
 
 #### Scenario: 直接執行遊戲
@@ -22,7 +22,7 @@
 
 ### Requirement: 主流程切換
 系統 SHALL 依下列順序推進狀態：
-`prologue → select → build →（aim → flying → settle）× n → levelclear →（loot）→ shop → build …`，
+`prologue → select → build →（aim → flying → settle →（tally））× n → levelclear →（loot）→ shop → build …`，
 最後一關離開補給站進 `clear`；任一關小豬用完仍未突破進 `over`。
 
 #### Scenario: 選派系開局
@@ -31,7 +31,12 @@
 
 #### Scenario: 單投結算
 - **WHEN** `flying` 狀態下場上存活的小豬歸零
-- **THEN** 進入 `settle`，停留 1.2 秒後呼叫 `_after_shot()`
+- **THEN** 進入 `settle`；有小豬進站時停留 1.0 秒後進入 `tally`，演出全部播完才呼叫 `_after_shot()`
+- **AND** 全部沒進站或在測試關時不進 `tally`，停留 1.2 秒後呼叫 `_after_shot()`
+
+#### Scenario: 還有小豬在飛
+- **WHEN** 一隻小豬進站，場上還有其他小豬
+- **THEN** 維持 `flying`，不開始結算演出
 
 #### Scenario: 達標提前過關
 - **WHEN** `_after_shot()` 後 `level_score >= target`（不論剩幾隻小豬）

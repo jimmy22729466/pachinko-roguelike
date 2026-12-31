@@ -108,7 +108,7 @@ func _build_nodes() -> void:
 	c_sky = _mk_sort()
 	c_land = _mk_sort()
 	c_sea = _mk_sort()
-	c_drag = Node2D.new()
+	c_drag = SortBox.new()
 	add_child(c_drag)
 	c_hold = _mk_box("hold")     # 抓在手上的提示膠囊：畫在所有動物之上，不會被鄰居蓋住
 	list_box = _mk_box("list")
@@ -124,10 +124,22 @@ func _mk_box(kind: String) -> Node2D:
 
 
 func _mk_sort() -> Node2D:
-	var n := Node2D.new()
+	var n := SortBox.new()
 	n.y_sort_enabled = true
 	add_child(n)
 	return n
+
+
+# 動物容器：自己的 _draw 在所有子節點之前，用來先鋪完整群動物的影子
+class SortBox extends Node2D:
+	func _process(_delta: float) -> void:
+		if is_visible_in_tree():
+			queue_redraw()
+
+	func _draw() -> void:
+		for n in get_children():
+			if n.visible:
+				n.paint_shadow(self)
 
 
 class DrawBox extends Node2D:
@@ -1052,8 +1064,11 @@ func _draw_thumb(ci: CanvasItem, d: Dictionary, at: Vector2, box: Vector2) -> vo
 	var sz := ZART.zoo_size(d)
 	var k := minf(box.x * 0.72 / maxf(sz.x, 1.0), box.y * 0.66 / maxf(sz.y, 1.0))
 	k = clampf(k, 0.30, 3.4)
+	var now := Time.get_ticks_msec() / 1000.0
+	ci.draw_set_transform(at + Vector2(4, 5) * minf(k, 1.0), 0.0, Vector2(k, k) * ZART.squash_of(d))
+	ZART.draw_shadow(ci, d, now)
 	ci.draw_set_transform(at, 0.0, Vector2(k, k) * ZART.squash_of(d))
-	ZART.draw_portrait(ci, d, Time.get_ticks_msec() / 1000.0)
+	ZART.draw_portrait(ci, d, now)
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 

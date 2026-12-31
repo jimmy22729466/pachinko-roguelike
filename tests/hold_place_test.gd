@@ -101,7 +101,7 @@ func _check_drag_still_works() -> void:
 		print("CHECK drag_skip (no card)")
 		return
 	var before: int = game.board.parts.size()
-	var cpos: Vector2 = game._hand_rect(hi).get_center()
+	var cpos: Vector2 = game._hand_stand(hi)   # 擺掉一隻之後其他隻留在原地，不在新的格子中心
 	game._on_press(cpos)
 	# 拖動超過門檻 → 不算點擊
 	game._pointer_move(cpos + Vector2(0, -60))

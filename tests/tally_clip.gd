@@ -76,8 +76,8 @@ func _ready() -> void:
 		t += 1
 		if game.state == "tally" and not marks.has("tally"):
 			marks["tally"] = frame
-			print("CLIP tally @f%d tally_n=%d total=%d pmul=%.2f" % [frame,
-				game.tally_beats, int(game.tally_final), game.tally_mul])
+			print("CLIP tally @f%d steps=%d shot=%d" % [frame,
+				game.tally_shot["steps"].size(), int(game.tally_shot["shot"])])
 		if game.state == "build" and marks.has("tally"):
 			marks["build"] = frame
 			print("CLIP back to build @f%d (+%d frames of tally) lscore=%d/%d" % [
@@ -89,7 +89,7 @@ func _ready() -> void:
 				int(game.level_score), int(game.target)])
 			break
 	await _record(36)
-	print("CLIP DONE frames=%d bin=%d tally_n=%d" % [frame, game.catch_bin.total(), game.tally_beats])
+	print("CLIP DONE frames=%d bin=%d" % [frame, game.catch_bin.total()])
 	get_tree().quit()
 
 

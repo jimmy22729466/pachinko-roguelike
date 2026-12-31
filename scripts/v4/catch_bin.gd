@@ -8,6 +8,7 @@ extends Node2D
 # =====================================================================
 const G = preload("res://scripts/v4/geom.gd")
 const COMIC = preload("res://scripts/v4/comic.gd")
+const DB = preload("res://scripts/v4/part_db.gd")
 
 const WOOD := Color("#e0bb8c")
 const WOOD_LIGHT := Color("#f7e6ca")
@@ -22,6 +23,7 @@ var board = null
 var host = null
 var stacks: Array = []      # 每格一個 Array，存已進槽的球節點
 var flash: Dictionary = {}  # slot -> 剩餘秒數（進槽時閃一下）
+var drawn_x: Array = []     # 目前畫面上的小木條位置（跟 divider_xs() 不同就要重畫）
 
 
 func _ready() -> void:
@@ -120,7 +122,37 @@ func clear_bin() -> void:
 	queue_redraw()
 
 
+# 小木條要畫在哪些 x：洞口動物身上的不畫，不然會切過牠的身體。
+# 正被拿起來的那一隻不算（原位已經空出來）
+func divider_xs() -> Array:
+	var zones: Array = []
+	if board != null:
+		for i in board.parts.size():
+			var p: Dictionary = board.parts[i]
+			if not board.alive(p) or int(p["layer"]) != DB.L_BOTTOM:
+				continue
+			if String(DB.def(String(p["id"]))["shape"]) != "zone":
+				continue
+			if host != null and host._part_lifted(i):
+				continue
+			zones.append(board.rect_of(p))
+	var xs: Array = []
+	for i in range(1, G.LAND_CELLS):
+		var sx := G.FX0 + float(i) * slot_w()
+		var cut := false
+		for z in zones:
+			if sx > (z as Rect2).position.x + 3.0 and sx < (z as Rect2).end.x - 3.0:
+				cut = true
+				break
+		if not cut:
+			xs.append(sx)
+	return xs
+
+
 func _process(delta: float) -> void:
+	# 洞口動物擺上、拿起、搬走、放回之後，小木條要跟著補上或讓開
+	if divider_xs() != drawn_x:
+		queue_redraw()
 	if flash.is_empty():
 		return
 	var alive := {}
@@ -133,30 +165,13 @@ func _process(delta: float) -> void:
 
 
 func _draw() -> void:
-	var w := slot_w()
 	var x0 := G.FX0
 	var x1 := G.FX1
 	var lip_y := LIP_TOP
 	var bot := G.LAND_Y + G.LAND_H
 	# 每格之間的小木條（只畫在擋板上方；跨好幾格的洞口動物不切開）
-	var zones: Array = []
-	if board != null:
-		var DB = load("res://scripts/v4/part_db.gd")
-		for p in board.parts:
-			if not board.alive(p) or int(p["layer"]) != DB.L_BOTTOM:
-				continue
-			if String(DB.def(String(p["id"]))["shape"]) != "zone":
-				continue
-			zones.append(board.rect_of(p))
-	for i in range(1, G.LAND_CELLS):
-		var sx := x0 + float(i) * w
-		var cut := false
-		for z in zones:
-			if sx > (z as Rect2).position.x + 3.0 and sx < (z as Rect2).end.x - 3.0:
-				cut = true
-				break
-		if cut:
-			continue
+	drawn_x = divider_xs()
+	for sx in drawn_x:
 		draw_line(Vector2(sx, G.LAND_Y + 2.0), Vector2(sx, lip_y - 1.0), COMIC.INK, 4.0)
 		draw_line(Vector2(sx, G.LAND_Y + 2.0), Vector2(sx, lip_y - 1.0), WOOD_DARK, 2.0)
 	# 前緣擋板（木頭橫條）：球的下半被蓋住，看起來就是坐在槽裡

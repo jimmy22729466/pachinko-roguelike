@@ -64,6 +64,6 @@ func _ready() -> void:
 			var txt := ""
 			if game.floaters.size() > 0:
 				txt = String(game.floaters[game.floaters.size() - 1]["text"])
-			print("[post %02d] floaters=%d hits=%d last=%s" % [i, game.floaters.size(), game.tally_hits.size(), txt])
+			print("[post %02d] floaters=%d last=%s" % [i, game.floaters.size(), txt])
 	print("DIAG DONE bin=%d" % game.catch_bin.total())
 	get_tree().quit()

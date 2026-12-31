@@ -2,7 +2,7 @@ extends Node
 
 # v6.5 外框（平頂＋左右兩個 90° 小圓角）碰撞驗收（headless，真的盤面＋真的小豬）
 #   godot --headless --fixed-fps 120 --quit-after 5000 --path . "res://tests/roof_test.tscn"
-#   驗：自由落體的球往上飛會撞到平頂天花板／兩個小圓角，絕不穿出外框；貼軌用滿力要貼過平頂、左上圓角落進最左欄
+#   驗：自由落體的球往上飛會撞到平頂天花板／兩個小圓角，絕不穿出外框；滿力發射是拋物線：不碰屋頂，掉到天空區中段才到左緣
 
 const G = preload("res://scripts/v4/geom.gd")
 const BDB = preload("res://scripts/v4/ball_db.gd")
@@ -90,7 +90,7 @@ func _ready() -> void:
 	var e5: Dictionary = await _fly(Vector2(380, 700), Vector2(0, -3600), 260)
 	_check("no_tunnel", e5["miny"] >= FLAT - 30.0, "miny=%.1f" % e5["miny"])
 
-	# ⑥ 正常發射走貼軌狀態機不受影響：滿力要貼過平頂、從左上圓角落到最左欄
+	# ⑥ 滿力發射：不碰屋頂，往下掉了一段才碰到左緣
 	game.board.reset()
 	await get_tree().physics_frame
 	var sp: RigidBody2D = game.balls.spawn(Vector2(G.RAIL_CH_X, G.LAUNCH_Y), Vector2.ZERO, BDB.tint("basic"), 0, {}, "basic")
@@ -99,6 +99,7 @@ func _ready() -> void:
 	var miny2 := INF
 	var minx2 := INF
 	var exited := false
+	var left_y := -1.0      # 第一次到左緣時的高度
 	for f in 320:
 		await get_tree().physics_frame
 		if not is_instance_valid(sp):
@@ -107,8 +108,10 @@ func _ready() -> void:
 		if sp.has_meta("lrail_done"):
 			exited = true
 			minx2 = minf(minx2, sp.position.x)
-	_check("full_power_flat", exited and miny2 <= FLAT + 30.0, "miny=%.1f 出軌=%s" % [miny2, exited])
-	_check("full_power_left", minx2 <= LEFTX + 24.0, "最左 x=%.1f（左欄球心 %.0f）" % [minx2, LEFTX])
+			if left_y < 0.0 and sp.position.x <= LEFTX + 4.0:
+				left_y = sp.position.y
+	_check("full_power_under_roof", exited and miny2 > FLAT + 1.0 and miny2 <= FLAT + 30.0, "miny=%.1f 出軌=%s" % [miny2, exited])
+	_check("full_power_left", minx2 <= LEFTX + 24.0 and left_y > 360.0, "最左 x=%.1f（左欄球心 %.0f），到左緣時 y=%.0f" % [minx2, LEFTX, left_y])
 	game.balls.balls.erase(sp)
 	if is_instance_valid(sp):
 		sp.free()

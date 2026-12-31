@@ -120,7 +120,7 @@ func spawn(pos: Vector2, vel: Vector2, tint: Color = Color("#f2f7ff"),
 	ball.mass = BALL_MASS
 	# v4.79：只用自己的 0.02，不再疊加引擎預設的 0.1（不然彈性開滿也只彈回 87%）
 	ball.linear_damp_mode = RigidBody2D.DAMP_MODE_REPLACE
-	ball.linear_damp = 0.02
+	ball.linear_damp = G.BALL_DAMP
 	ball.angular_damp = 0.06
 	ball.gravity_scale = G.BALL_GRAVITY
 	ball.continuous_cd = RigidBody2D.CCD_MODE_CAST_SHAPE
@@ -224,7 +224,7 @@ func alive_count() -> int:
 # 每物理幀：磁力、場效果、卡球救援、落地判定
 # =====================================================================
 # =====================================================================
-# 貼軌發射（v6.2）：球被約束在球心線上跑，重力只作用在切線分量
+# 發射軌道：球凍結、沿發射道與出口曲線移動，到洞口（G.MOUTH）離手交給物理
 # =====================================================================
 var rail = null
 
@@ -235,60 +235,23 @@ func rail_path():
 	return rail
 
 
+# 路線與速度規則都在 launch_rail.step()，預測（simulate）也走同一支，實跑才會跟預測一致
 func _advance_lrail(b, delta: float) -> void:
 	var nr = rail_path()
 	var st: Dictionary = b.get_meta("lrail")
-	var v := float(st["v"])
-	var gpx := float(nr.grav)
-	if String(st["st"]) == "lane":
-		# 狀態 A：純垂直上升，只受重力減速
-		v -= gpx * delta
-		var s := float(st["s"]) + v * delta
-		if s >= nr.lane_len:
-			st["st"] = "arc"
-			st["th"] = 0.0
-			st["v"] = v
-			st["s"] = nr.lane_len
+	match nr.step(st, delta):
+		LR.BACK:
+			# 爬不到洞口就滑回拉把 → 單隻免費重拉
+			b.remove_meta("lrail")
+			b.freeze = false
+			b.linear_velocity = Vector2.ZERO
+			_return_to_plunger(b)
+		LR.OUT:
+			b.position = G.MOUTH
+			_detach_rail(b, st["rel"])
+		_:
 			b.set_meta("lrail", st)
-			b.position = Vector2(G.RAIL_CH_X, G.CORNER_Y)
-			return
-		if s <= 0.0:
-			# 爬不到圓角就滑回拉把 → 單隻免費重拉
-			b.remove_meta("lrail")
-			b.freeze = false
-			b.linear_velocity = Vector2.ZERO
-			_return_to_plunger(b)
-			return
-		st["s"] = s
-		st["v"] = v
-		b.set_meta("lrail", st)
-		b.position = Vector2(G.RAIL_CH_X, G.LAUNCH_Y - s)
-		return
-	# 狀態 B：貼合右上 90° 圓角（極座標 theta，0 → -π/2，往左遞減）
-	var th := float(st["th"])
-	v += -gpx * cos(th) * delta
-	th -= (v / nr.r) * delta
-	if v * v / nr.r < -gpx * sin(th):
-		if th > -0.22:
-			# 幾乎還卡在圓角入口就撐不住 → 這顆滑回拉把，免費重拉（不算一顆球）
-			b.remove_meta("lrail")
-			b.freeze = false
-			b.linear_velocity = Vector2.ZERO
-			_return_to_plunger(b)
-			return
-		# 重力朝圓心的分量已經大於離心力 → 脫軌，切線速度交給自由落體
-		_detach_rail(b, Vector2(v * sin(th), -v * cos(th)))
-		return
-	if th <= -PI * 0.5:
-		# 滑過右上圓角：在平頂起點以純水平向左離手（vx = -v、vy = 0），
-		# 之後是「自然貼頂飛行」——快就壓在平頂滑到左上圓角、慢就在平頂中段畫高弧線落下
-		b.position = Vector2(G.CORNER_TR_X, G.RAIL_FLAT_Y)
-		_detach_rail(b, Vector2(-v, 0.0))
-		return
-	st["th"] = th
-	st["v"] = v
-	b.set_meta("lrail", st)
-	b.position = nr.pos_at(th)
+			b.position = nr.pos_on(st)
 
 
 func _detach_rail(b, vel: Vector2) -> void:
@@ -307,12 +270,6 @@ func _detach_rail(b, vel: Vector2) -> void:
 func _rail_gate(b: RigidBody2D) -> bool:
 	if not b.has_meta("lrail_done"):
 		return false
-	# 左側是機台外牆。球從左上圓角高速垂直落下時若被穿透，夾回牆內（免得飛出機台）
-	var lx := G.RAIL_LEFT_X
-	if b.position.x < lx and b.position.y < G.LAND_Y:
-		b.position.x = lx
-		b.linear_velocity.x = maxf(b.linear_velocity.x, 0.0)
-		return true
 	if b.linear_velocity.y <= 0.0:
 		return false
 	if absf(b.position.x - G.RAIL_CH_X) >= G.RAIL_W:
@@ -325,8 +282,9 @@ func _rail_gate(b: RigidBody2D) -> bool:
 
 
 # 機台外框＝真的牆（v6.5）：平頂＋左右兩個 90° 小圓角，自由落體的球撞到內壁會沿著它滑，不會穿出去
-#   球心可達的範圍＝「平頂天花板 RAIL_FLAT_Y、左右圓角半徑 RAIL_R_PATH、兩側內壁 x=80 / 675」
-#   反彈係數 0：只把「朝外」的徑向速度吃掉，切線分量原封不動 → 貼著牆滑，不會彈開
+#   屋頂與圓角反彈係數 0：只把「朝外」的徑向速度吃掉，切線分量原封不動 → 貼著滑，不會彈開
+#   左牆跟右牆一樣交給物理反彈（SIDE_WALL_BOUNCE）；這裡只救整顆球心穿進牆裡的情況，
+#   不能在球剛碰到牆時就改速度，否則會搶在物理反彈之前把它吃掉
 func _roof_clamp(b: RigidBody2D, delta: float) -> void:
 	var p := b.position
 	# 屋頂高度（圓角圓心以上）：平頂＋兩個圓角
@@ -343,10 +301,11 @@ func _roof_clamp(b: RigidBody2D, delta: float) -> void:
 				b.linear_velocity.y = 0.0
 			return
 		return
-	# 圓角以下：兩側內壁（左牆 80、右牆 675＝發射道內牆）
-	if p.x < G.RAIL_LEFT_X:
-		b.position.x = G.RAIL_LEFT_X
-		b.linear_velocity.x = maxf(b.linear_velocity.x, 0.0)
+	# 圓角以下：左牆，以及發射道的球心線
+	if p.x < G.WALL_LEFT:
+		b.position.x = G.WALL_LEFT + float(b.get_meta("br"))
+		if b.linear_velocity.x < 0.0:
+			b.linear_velocity.x *= -G.SIDE_WALL_BOUNCE
 	elif p.x > G.RAIL_CH_X:
 		b.position.x = G.RAIL_CH_X
 		b.linear_velocity.x = minf(b.linear_velocity.x, 0.0)
@@ -2690,17 +2649,31 @@ func web_pull(target: Vector2) -> bool:
 # =====================================================================
 # 落地聲勢的唯一公式（不含接力）：落地結算與飛行中的即時值（extra=0、pmul=1）都用這個
 func ball_value(ball: RigidBody2D, extra: float = 0.0, pmul: float = 1.0) -> float:
+	return float(value_parts(ball, extra, pmul)["total"])
+
+
+# ball_value 的各個因子（結算演出照這份拆解）：
+#   total ＝ (raw + base + extra) × ball_mult × pmul × settle_mul × split_mul × carry_mul
+func value_parts(ball: RigidBody2D, extra: float = 0.0, pmul: float = 1.0) -> Dictionary:
 	var hits := int(ball.get_meta("hits"))
 	var raw := float(ball.get_meta("raw"))
 	var base := LAND_BASE * (1.0 + LAND_PER_HIT * float(hits))
-	var total: float = (raw + base + extra) * score.ball_mult * pmul
 	# 球種的落地倍率（金幣珠 ×2）
-	total *= BDB.settle_mul(String(ball.get_meta("btype")))
+	var settle_mul := BDB.settle_mul(String(ball.get_meta("btype")))
 	# 分裂出來的分身每層只算 45%，避免分裂流滾出離譜分數
-	total *= pow(SPLIT_DECAY + split_decay_add, float(int(ball.get_meta("splits"))))
+	var split_mul := pow(SPLIT_DECAY + split_decay_add, float(int(ball.get_meta("splits"))))
 	# v6.0 搬運連段：被動物搬幾次就 ×1.2^幾（上限 6 次）
-	total *= carry_mul(ball)
-	return total
+	var carry := carry_mul(ball)
+	return {
+		"raw": raw, "base": base, "extra": extra, "hits": hits, "ball_mult": float(score.ball_mult), "pmul": pmul,
+		"settle_mul": settle_mul, "split_mul": split_mul, "carry_mul": carry,
+		"total": (raw + base + extra) * score.ball_mult * pmul * settle_mul * split_mul * carry,
+	}
+
+
+# 整投即時分數（含管理費）：由 game 算，跟算式條的「這投分數」同一個數字
+func _host_shot() -> float:
+	return float(host._live_shot()) if host != null and host.has_method("_live_shot") else 0.0
 
 
 # 目前聲勢：已進站的池＋場上每隻小豬現在落在 ×1 格子會拿到的聲勢
@@ -2726,19 +2699,28 @@ func shot_state() -> Dictionary:
 func _settle(ball: RigidBody2D, reason: String) -> void:
 	if not is_instance_valid(ball) or bool(ball.get_meta("settled")):
 		return
+	# 沒進站時要從即時分數扣掉的量：趁牠還算在場上時先記下（暫估聲勢、整投即時分數）
+	var lost_hype := 0.0
+	var shot0 := 0.0
+	if reason != SETTLE_LANDED:
+		lost_hype = ball_value(ball)
+		shot0 = _host_shot()
 	ball.set_meta("settled", true)
 	# v4.50：小豬一定要落進最底下的終點站格子才計分；出界、逾時、卡住都是 0 分
 	# v4.67 救生圈（抗爭道具）：每關 1 次，沒進站的小豬改算落在 ×save 的格子（host 決定給不給）
 	if reason != SETTLE_LANDED and host != null and host.has_method("relic_miss_save"):
 		var save := float(host.relic_miss_save(ball))
 		if save > 0.0:
-			var stotal: float = ball_value(ball, 0.0, save)
+			var sparts := value_parts(ball, 0.0, save)
+			var stotal: float = sparts["total"]
 			score.hype_pool += stotal
 			balls.erase(ball)
 			if host.has_method("on_ball_path"):
 				host.on_ball_path(ball.get_meta("path"))
 			if host.has_method("on_ball_landed"):
 				host.on_ball_landed(Vector2(clampf(ball.position.x, G.FX0 + 1.0, G.FX1 - 1.0), G.LAND_Y), stotal, {}, save)
+			if host.has_method("on_ball_saved"):
+				host.on_ball_saved(ball, sparts, ball.get_meta("tally", []))
 			ball.queue_free()
 			return
 	if reason != SETTLE_LANDED:
@@ -2748,7 +2730,7 @@ func _settle(ball: RigidBody2D, reason: String) -> void:
 		if host.has_method("on_ball_path"):
 			host.on_ball_path(ball.get_meta("path"))
 		if host.has_method("on_ball_missed"):
-			host.on_ball_missed(ball.position, reason)
+			host.on_ball_missed(ball.position, reason, lost_hype, shot0 - _host_shot())
 		ball.queue_free()
 		return
 	var x := clampf(ball.position.x, G.FX0 + 1.0, G.FX1 - 1.0)
@@ -2794,7 +2776,8 @@ func _settle(ball: RigidBody2D, reason: String) -> void:
 		extra += float(host.relic_land_bonus(ball))
 	if host != null and host.has_method("relic_land_mul"):
 		pmul *= float(host.relic_land_mul())
-	var total: float = ball_value(ball, extra, pmul)
+	var parts := value_parts(ball, extra, pmul)
+	var total: float = parts["total"]
 	var peff := ""
 	if not pocket.is_empty():
 		peff = String(DB.def(String(pocket["id"]))["eff"])
@@ -2816,13 +2799,13 @@ func _settle(ball: RigidBody2D, reason: String) -> void:
 	if host.has_method("on_ball_landed"):
 		host.on_ball_landed(ball.position, total, pocket, pmul)
 	# v7.0：不刪節點，改收進終點洞口的集球槽（凍結＋關碰撞，純展示，不會干擾還在飛的球）
-	_catch(ball, x, total, pocket, pmul)
+	_catch(ball, x, total, pocket, pmul, parts)
 
 
 # v7.0 集球槽：把已經結算的小豬留成一顆展示球
 #   凍結剛體、清掉碰撞層與監測、從 balls 陣列移除（已在上游 erase），
-#   交給 host 排進洞口槽位並啟動序列回放。物理結果早已算完，這裡只做視覺留存。
-func _catch(ball: RigidBody2D, x: float, total: float, pocket: Dictionary, pmul: float) -> void:
+#   交給 host 排進洞口槽位並收下回放資料（全部離場後才播）。物理結果早已算完，這裡只做視覺留存。
+func _catch(ball: RigidBody2D, x: float, total: float, pocket: Dictionary, pmul: float, parts: Dictionary) -> void:
 	ball.set_meta("settled", true)
 	# v7.1：進槽後小豬已經停在集球槽裡，飛行拖尾要收掉，否則結算暗場上會留一條紅色長尾巴
 	ball.set_meta("trail", [])
@@ -2831,7 +2814,7 @@ func _catch(ball: RigidBody2D, x: float, total: float, pocket: Dictionary, pmul:
 	ball.set_meta("bin_pmul", pmul)
 	ball.set_meta("bin_pocket", String(pocket.get("id", "")))
 	if host != null and host.has_method("on_ball_caught"):
-		host.on_ball_caught(ball, x, total, pocket, pmul, ball.get_meta("tally", []))
+		host.on_ball_caught(ball, x, total, pocket, pmul, ball.get_meta("tally", []), parts)
 	else:
 		ball.queue_free()
 

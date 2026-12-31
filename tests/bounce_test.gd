@@ -53,6 +53,58 @@ func _drop(id: String, btype: String) -> float:
 	return (low - top) / (low - y0)
 
 
+# 左右牆都要彈回七成：實際跑 ball_mgr 的逐幀邏輯，掃速度、起點（＝撞牆那一幀的對齊）、角度、最小與最大的球
+func _wall_sweep() -> void:
+	game.board.reset()
+	game.balls.set_physics_process(true)
+	await get_tree().physics_frame
+	for btype in ["basic", _by_radius(false), _by_radius(true)]:
+		var br := float(BDB.def(btype)["r"])
+		for ang in [0.0, 1.0]:                # vy／vx：正面、45°
+			var res := {}
+			for sx in [-1.0, 1.0]:
+				var lo := INF
+				var hi := -INF
+				var tan_lo := INF
+				var out := 0
+				var n := 0
+				var face: float = G.WALL_LEFT + br if sx < 0.0 else G.FX1 - 2.0 - br
+				for sp in range(200, 2001, 50):
+					var six: Array = []
+					for k in 6:               # 同時 6 顆（互不碰撞），起點各差 1/6 幀的路程
+						var step := float(sp) / 120.0
+						var q: RigidBody2D = game.balls.spawn(Vector2(face - sx * step * (4.0 + float(k) / 6.0), 500.0),
+							Vector2(float(sp) * sx, float(sp) * ang), BDB.tint(btype), 0, {}, btype)
+						q.gravity_scale = 0.0
+						q.set_meta("lrail_done", true)
+						six.append(q)
+					for f in 12:
+						await get_tree().physics_frame
+						for q in six:
+							if q.position.x < G.WALL_LEFT or q.position.x > G.FX1:
+								out += 1
+					for q in six:
+						n += 1
+						lo = minf(lo, -q.linear_velocity.x * sx / float(sp))
+						hi = maxf(hi, -q.linear_velocity.x * sx / float(sp))
+						tan_lo = minf(tan_lo, q.linear_velocity.y / float(sp))
+					game.balls.clear_all()
+					await get_tree().physics_frame
+				res[sx] = tan_lo
+				_check("wall70_%s_r%d_%s" % ["left" if sx < 0.0 else "right", int(br), "45deg" if ang > 0.0 else "front"],
+					lo > 0.68 and hi < 0.72 and out == 0, "ratio=%.3f..%.3f vy=%.3f n=%d 穿牆=%d" % [lo, hi, tan_lo, n, out])
+			_check("wall_same_vy_r%d_%s" % [int(br), "45deg" if ang > 0.0 else "front"], absf(float(res[-1.0]) - float(res[1.0])) < 0.01)
+
+
+func _by_radius(biggest: bool) -> String:
+	var best := "basic"
+	for t in BDB.TYPES.keys():
+		var d := float(BDB.def(t)["r"]) - float(BDB.def(best)["r"])
+		if (d > 0.0) if biggest else (d < 0.0):
+			best = String(t)
+	return best
+
+
 func _ready() -> void:
 	game = load("res://Game.tscn").instantiate()
 	add_child(game)
@@ -94,10 +146,11 @@ func _ready() -> void:
 		_check("wall_%s" % ("left" if sx < 0.0 else "right"), w.linear_velocity.x * sx < 0.0 and absf(keep - 0.70) <= 0.02, "keep=%.3f" % keep)
 		game.balls.balls.erase(w)
 		w.free()
-	# 空盤真發射：v6.3 力道 0.4 以上才爬得過屋頂／掉進盤面；路線不該隨 BALL_SPEED 改變，時間才會
+	await _wall_sweep()
+	# 空盤真發射：每格力道都要掉進盤面；路線不該隨 BALL_SPEED 改變，時間才會
 	game.balls.set_physics_process(true)
 	var land_x: Array = []
-	for pw in [0.4, 0.5, 0.7, 0.85, 1.0, 1.0]:
+	for pw in [0.1, 0.4, 0.7, 0.85, 1.0, 1.0]:
 		game.board.reset()
 		await get_tree().physics_frame
 		game._launch(pw)
@@ -126,10 +179,10 @@ func _ready() -> void:
 	# 同一個力道連發兩次，路線要一模一樣（首球決定性）
 	var same: bool = land_x.size() == 6 and (land_x[4] as Vector2).distance_to(land_x[5]) < 0.01
 	_check("launch_repeat", same, str(land_x.slice(4)))
-	# v6.3 低力道：爬不到屋頂就滑回拉把（免費重拉、不消耗一顆球）
+	# 低於有效力道：爬不到洞口就滑回拉把（免費重拉、不消耗一顆球）
 	game.board.reset()
 	await get_tree().physics_frame
-	game._launch(0.1)
+	game._launch(0.05)
 	var lb: RigidBody2D = game.balls.balls[-1]
 	var returned := false
 	var entered := false

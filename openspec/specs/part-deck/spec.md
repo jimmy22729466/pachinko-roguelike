@@ -1,10 +1,10 @@
 # part-deck Specification
 
 ## Purpose
-描述夥伴卡（圖紙）的循環與派遣點：起始牌庫、每隻小豬抽牌、派遣點預算、收回手牌、棄牌與洗牌、換關回收、補給站加牌與送走夥伴。
+描述夥伴卡（圖紙）的循環與派遣點：起始牌庫、每隻小豬抽牌、派遣點預算、棄牌與洗牌、換關回收、補給站加牌與送走夥伴。
 實作位置：`scripts/v4/deck_mgr.gd`（`draw_pile`、`discard_pile`、`discard`、`add`、`remove_one`、`reseed`、`reshuffle`），
 `scripts/v4/game.gd`（`start_run`、`_start_level`、`_begin_ball`、`_refill_hand`、`_recycle_hand`、`place_cap`、`_dispatch_for_ball`、
-`_mark_placed`、`return_to_hand`、`_buy_shop`、`_sell_card`）。
+`_mark_placed`、`_buy_shop`、`_sell_card`）。
 迴歸測試：`tests/consume_test.tscn`（預期 `CHECK1..6 OK`）、`tests/dispatch_test.tscn`、`tests/sell_test.tscn`。
 手牌列與拖曳 UI 見 `ui-build-controls`，補給站畫面見 `ui-shop`。隱藏測試關的手牌與點數見 `ui-screen-flow`，不適用本規格。
 
@@ -56,7 +56,7 @@
 
 沒用完的點數 MUST 留到下一隻小豬，但不超過上限，也不跨關。
 從手牌擺上機台時扣點，並記下實際花的點數；搬動、旋轉已在機台上的夥伴 MUST NOT 扣點，不論是哪一隻小豬時擺的。
-點數不足的手牌不能擺放。放上機台的卡標記 `placed`，它的零件留在機台，這一關內不再回到循環。
+點數不足的手牌不能擺放。放上機台的卡立刻離開手牌，它的零件留在機台，這一關內不再回到循環。
 
 #### Scenario: 各流派的點數
 - **WHEN** 沒有任何抗爭道具
@@ -78,14 +78,13 @@
 
 註：`place_extra` 目前沒有任何地方會增加。
 
-### Requirement: 收回手牌
-這隻小豬剛從手牌擺上機台的夥伴，在發射前 SHALL 可以拖回手牌區收回（`return_to_hand`）：
-從機台移除、手牌恢復未放置、退還擺放時實際花的點數（不超過上限）。
-之前的小豬擺的夥伴 MUST NOT 收回。
+### Requirement: 擺上去就不收回
+從手牌擺上機台的夥伴 MUST NOT 能收回手牌，也 MUST NOT 退還派遣點，包括這隻小豬剛擺的。
+註：`return_to_hand()` 還在程式裡，但擺放當下卡片就離開手牌，正常遊玩不會走到，只剩測試使用。
 
-#### Scenario: 收回剛擺的獅子
+#### Scenario: 把剛擺的獅子拖回手牌區
 - **WHEN** 剩 4 點時擺下獅子（剩 1 點），再把牠拖回手牌區
-- **THEN** 獅子回到手牌、派遣點回到 4，卡片總數不變
+- **THEN** 獅子回到機台上的原位，手牌少 1 張、派遣點仍是 1
 
 ### Requirement: 發射時棄牌
 按發射鈕時系統 SHALL 呼叫 `_recycle_hand()`：所有未放置的手牌進棄牌區，手牌清空。
@@ -119,7 +118,7 @@
 持有減半的抗爭道具（`sell_half`）時再除以 2；每次進店重新從 20 起算。牌組沒有張數下限，可以送到一張不剩。
 系統先從牌庫拿，沒有再從棄牌區拿；都沒有（卡在機台上）時記進 `sell_board_skip`，進下一關回收時跳過那一張。
 代幣不足或牌組已空時 MUST NOT 執行。
-牌組張數為牌庫、棄牌區、未放置的手牌與仍在機台上的夥伴合計，每張卡 MUST 只算一次；已收回手牌的夥伴不算在機台上。
+牌組張數為牌庫、棄牌區、未放置的手牌與仍在機台上的夥伴合計，每張卡 MUST 只算一次。
 
 #### Scenario: 連續送走三張
 - **WHEN** 同一次進店送走 3 張夥伴
@@ -129,6 +128,6 @@
 - **WHEN** 唯一一張犀牛擺在機台上，過關後在補給站送走犀牛
 - **THEN** 進下一關時犀牛不回牌庫，牌組裡沒有犀牛
 
-#### Scenario: 收回手牌後的張數
-- **WHEN** 牌組 8 張，擺下一隻獅子再收回手牌，反覆兩次
-- **THEN** 牌組張數仍是 8，持有小籠子時加成照常生效
+#### Scenario: 擺上機台後的張數
+- **WHEN** 牌組 8 張，擺下一隻獅子
+- **THEN** 牌組張數仍是 8（手牌、牌庫、棄牌共 7 張，機台 1 隻），持有小籠子時加成照常生效

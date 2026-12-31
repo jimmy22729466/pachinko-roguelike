@@ -15,7 +15,7 @@ func _ready() -> void:
 	lab.add_theme_font_override("font", load("res://assets/ui_font.otf"))
 	lab.add_theme_font_size_override("font_size", 28)
 	lab.add_theme_color_override("font_color", Color("#17142b"))
-	lab.text = "撿 刷 新 商 金 幣 彈 珠 撿到 刷新商品\n金幣商店 前往第 2 關 收工・全台制霸"
+	lab.text = "撿 刷 新 商 金 幣 彈 珠 撿到 刷新商品\n金幣商店 前往第 2 關 收工・全台制霸\n按住看詳情 刪 匯 叮咚 噗 眨 輻 餵 鬥 踏躲趟"
 	vp.add_child(lab)
 	for i in 4:
 		await get_tree().process_frame

@@ -57,9 +57,9 @@ func _try(v: Dictionary) -> void:
 		await get_tree().process_frame
 		t += 1
 		if game.state == "tally":
-			print("V %s lv=%d target=%d parts=%d holes=%d LAND t=%d beats=%d mul=%.2f total=%.0f lscore=%d" % [
-				v["name"], game.level, int(game.target), put, wput, t, game.tally_beats, game.tally_mul,
-				game.tally_final, int(game.level_score)])
+			print("V %s lv=%d target=%d parts=%d holes=%d LAND t=%d steps=%d shot=%.0f lscore=%d" % [
+				v["name"], game.level, int(game.target), put, wput, t, game.tally_shot["steps"].size(),
+				float(game.tally_shot["shot"]), int(game.level_score)])
 			break
 		if game.state == "levelclear" or game.state == "gameover":
 			print("V %s END t=%d state=%s" % [v["name"], t, game.state])

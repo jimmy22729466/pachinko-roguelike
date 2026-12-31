@@ -1,152 +1,116 @@
 extends RefCounted
-# v6.5 台灣夜市彈珠台「平頂＋左右兩個 90° 小圓角」發射軌道（幾何＋預測）
+# 發射軌道（幾何＋預測）
 #
-# 球心線＝ ① 右側純垂直發射道（x=RAIL_CH_X，y=LAUNCH_Y → CORNER_Y）
-#          ＋② 右上 90° 圓角（圓心 (CORNER_TR_X, CORNER_Y)、半徑 RAIL_R_PATH，theta 0 → -π/2）
-#          ＋③ 平頂水平段（y=RAIL_FLAT_Y，x=CORNER_TR_X → CORNER_TL_X）
-#          ＋④ 左上 90° 圓角（theta -π/2 → -π）→ 沿左側內壁垂直落下
+# 球心線＝ ① 發射道純垂直上升（x=RAIL_CH_X，LAUNCH_Y → BEND_Y）
+#          ＋② 出口曲線（三次貝茲）：從垂直平順彎到離手方向，終點 G.MOUTH
+# 到 MOUTH 就離手，速度＝G.release_velocity(力道)，之後是單純的自由落體拋物線，不貼屋頂。
 #
-# 極座標：右邊 3 點鐘 theta=0、頂端 12 點鐘 -π/2、左邊 9 點鐘 -π（往左是 theta 遞減）
-#   x = cx + r·cos(theta)、y = cy + r·sin(theta)
-#   往前（逆時針）的單位切線 = (sin(theta), -cos(theta))
-#   切線上的重力分量 a_t = -g·cos(theta)
-#   貼不住（重力朝圓心分量 > 離心力）的條件：v²/r < -g·sin(theta)
-#
-# 狀態機（ball_mgr._advance_lrail）：
-#   A 發射道純垂直上升 → B 右上圓角（可能中途脫軌）→ 平頂：離手瞬間純水平向左（vx=-v, vy=0）
-#   之後就是「自然貼頂飛行」：太快就靠 ball_mgr._roof_clamp 壓在平頂滑、左上圓角接住往下掉；
-#   太慢就在平頂前中段畫出高弧線落進中央釘陣。左右兩個圓角都由 _roof_clamp 當牆處理。
+# 速度：發射道只受重力減速；最後 BRAKE_LEN 改成把 v² 線性收到離手速度，交接時沒有突然的停頓。
+# step() 是唯一的推進規則，ball_mgr（實跑）與 simulate()（預測）共用。
 
 const G = preload("res://scripts/v4/geom.gd")
 
+enum {ON, OUT, BACK}   # step() 的結果：還在軌道上／到洞口離手／滑回拉把
+
+const BEND_SEG := 40           # 出口曲線切幾段
+const BEND_IN := 42.0          # 曲線起點的把手長（往上）
+const BEND_OUT := 28.0         # 曲線終點的把手長（沿離手方向往回）
+
 var grav := 980.0 * G.BALL_GRAVITY   # 球實際感受到的重力（px/s²）
-var cx := 0.0          # 右上圓角圓心
-var cy := 0.0
-var r := 0.0           # 球心貼壁半徑（已扣掉球半徑）
-var lane_len := 0.0
-var flat_x0 := 0.0     # 平頂右端（＝右上圓角圓心 x）
-var flat_x1 := 0.0     # 平頂左端（＝左上圓角圓心 x）
+var lane_len := G.LAUNCH_Y - G.BEND_Y   # 直線段長度
 
 
-func _init() -> void:
-	cx = G.CORNER_TR_X
-	cy = G.CORNER_Y
-	r = G.RAIL_R_PATH
-	lane_len = G.LAUNCH_Y - G.CORNER_Y
-	flat_x0 = G.CORNER_TR_X
-	flat_x1 = G.CORNER_TL_X
+# 離手速度為 rel 時的出口曲線（取樣點）與總長
+func bend(rel: Vector2) -> Dictionary:
+	var p0 := Vector2(G.RAIL_CH_X, G.BEND_Y)
+	var c1 := p0 + Vector2(0.0, -BEND_IN)
+	var c2: Vector2 = G.MOUTH - rel.normalized() * BEND_OUT
+	var pts := PackedVector2Array()
+	var length := 0.0
+	for i in BEND_SEG + 1:
+		var p := p0.bezier_interpolate(c1, c2, G.MOUTH, float(i) / float(BEND_SEG))
+		if i > 0:
+			length += p.distance_to(pts[i - 1])
+		pts.append(p)
+	return {"pts": pts, "len": length}
 
 
-# 右上圓角上的點（theta 0 → -π/2）
-func pos_at(th: float) -> Vector2:
-	return Vector2(cx + r * cos(th), cy + r * sin(th))
+# 推進一步。st 由呼叫端保管，開始時只需要 {"s": 0.0, "v": 初速}，其餘在第一步補上
+func step(st: Dictionary, delta: float) -> int:
+	if not st.has("rel"):
+		var rel: Vector2 = G.release_velocity(G.launch_power(float(st["v"])), grav)
+		var bd := bend(rel)
+		st["rel"] = rel
+		st["bend"] = bd["pts"]
+		st["total"] = lane_len + float(bd["len"])
+	var v := float(st["v"])
+	var total := float(st["total"])
+	var brake := total - G.BRAKE_LEN
+	if float(st["s"]) >= brake:
+		var v_in := float(st.get("vin", v))
+		st["vin"] = v_in
+		var k := clampf((float(st["s"]) - brake) / G.BRAKE_LEN, 0.0, 1.0)
+		v = sqrt(lerpf(v_in * v_in, (st["rel"] as Vector2).length_squared(), k))
+	else:
+		v -= grav * delta
+	st["v"] = v
+	st["s"] = float(st["s"]) + v * delta
+	if float(st["s"]) <= 0.0:
+		return BACK
+	return OUT if float(st["s"]) >= total else ON
 
 
-func tangent_at(th: float) -> Vector2:
-	return Vector2(sin(th), -cos(th))
+# 目前走到的位置
+func pos_on(st: Dictionary) -> Vector2:
+	var s := float(st["s"])
+	if s <= lane_len:
+		return Vector2(G.RAIL_CH_X, G.LAUNCH_Y - s)
+	s -= lane_len
+	var pts: PackedVector2Array = st["bend"]
+	for i in range(1, pts.size()):
+		var d := pts[i - 1].distance_to(pts[i])
+		if s <= d:
+			return pts[i - 1].lerp(pts[i], s / d)
+		s -= d
+	return G.MOUTH
 
 
-# 左上圓角上的點（theta -π/2 → -π）
-func pos_left(th: float) -> Vector2:
-	return Vector2(G.CORNER_TL_X + r * cos(th), G.CORNER_Y + r * sin(th))
-
-
-# 整條球心線取樣（給 HUD 讓位檢查與預覽用）：發射道 → 右上角 → 平頂 → 左上角 → 左牆
+# 小豬會經過的範圍取樣（給 HUD 讓位檢查用）：發射道＋滿力的出口曲線與拋物線
 func path_pts() -> Array:
-	var pts: Array = []
-	pts.append(Vector2(G.RAIL_CH_X, G.LAUNCH_Y))
-	for i in 13:
-		pts.append(Vector2(G.RAIL_CH_X, lerpf(G.LAUNCH_Y, G.CORNER_Y, float(i) / 12.0)))
-	for i in 13:
-		pts.append(pos_at(-PI * 0.5 * float(i) / 12.0))
-	for i in 13:
-		pts.append(Vector2(lerpf(G.CORNER_TR_X, G.CORNER_TL_X, float(i) / 12.0), G.RAIL_FLAT_Y))
-	for i in 13:
-		pts.append(pos_left(-PI * 0.5 - PI * 0.5 * float(i) / 12.0))
-	pts.append(Vector2(G.RAIL_LEFT_X, G.FY0))
+	var sim := simulate(G.LAUNCH_V_MAX)
+	var pts: Array = Array(sim["pts"] as PackedVector2Array)
+	pts.append_array(Array(sim["flight"] as PackedVector2Array))
 	return pts
 
 
-# 平頂＋左右圓角的「天花板」約束（預測軌跡要跟實際物理一致，所以模擬時照樣夾一次）
-# 回傳 [位置, 速度]
-func _clamp_roof(p: Vector2, vel: Vector2) -> Array:
-	if p.y >= cy:
-		# 圓角以下：左右兩側內壁（左牆 80、發射道內牆 675）
-		if p.x < G.RAIL_LEFT_X:
-			p.x = G.RAIL_LEFT_X
-			vel.x = maxf(vel.x, 0.0)
-		elif p.x > G.RAIL_CH_X:
-			p.x = G.RAIL_CH_X
-			vel.x = minf(vel.x, 0.0)
-		return [p, vel]
-	if p.x > cx or p.x < G.CORNER_TL_X:
-		var c := Vector2(cx, cy) if p.x > cx else Vector2(G.CORNER_TL_X, cy)
-		var d := p - c
-		var dist := d.length()
-		if dist > r and dist > 0.001:
-			var n := d / dist
-			var vr := vel.dot(n)
-			p = c + n * r
-			if vr > 0.0:
-				vel -= n * vr
-		return [p, vel]
-	if p.y < G.RAIL_FLAT_Y:
-		p.y = G.RAIL_FLAT_Y
-		vel.y = maxf(vel.y, 0.0)
-	return [p, vel]
-
-
-# 依離手初速 v0 預測整條軌跡：回傳 {pts, ok, why, th, v, vel, flight, land}
-# flight 是脫離軌道後（含平頂貼頂飛行與左上圓角）的自由飛行取樣，只畫到掉進盤面頂端 y=FY0 為止
-func simulate(v0: float, dt := 1.0 / 120.0) -> Dictionary:
-	var pts := PackedVector2Array()
-	pts.append(Vector2(G.RAIL_CH_X, G.LAUNCH_Y))
-	var v := v0
-	var s := 0.0
-	var guard := 0
-	while s < lane_len and guard < 6000:
-		v -= grav * dt
-		if v <= 0.0:
-			return {"pts": pts, "ok": false, "why": "力道不足（爬不到右上圓角）", "th": 0.0, "v": v,
-				"vel": Vector2.ZERO, "flight": PackedVector2Array(), "land": Vector2.ZERO}
-		s += v * dt
-		pts.append(Vector2(G.RAIL_CH_X, G.LAUNCH_Y - minf(s, lane_len)))
-		guard += 1
-	# 右上 90° 圓角
-	var th := 0.0
-	var out := {}
-	while th > -PI * 0.5 and guard < 20000:
-		v += -grav * cos(th) * dt
-		th -= (v / r) * dt
-		pts.append(pos_at(maxf(th, -PI * 0.5)))
-		if v * v / r < -grav * sin(th):
-			out = {"why": "右上圓角脫軌", "th": th, "v": v,
-				"vel": Vector2(v * sin(th), -v * cos(th))}
+# 依初速 v0 預測整條路線：{ok, why, pts, th, v, vel, flight, land}
+#   pts＝軌道段；vel／v／th＝離手速度、速率、仰角（弧度）；flight＝離手後的自由落體，畫到 y_end 為止；land＝最後一點
+func simulate(v0: float, dt := 1.0 / 120.0, y_end := G.FY0) -> Dictionary:
+	var pts := PackedVector2Array([Vector2(G.RAIL_CH_X, G.LAUNCH_Y)])
+	var st := {"s": 0.0, "v": v0}
+	var res := ON
+	for i in 6000:
+		res = step(st, dt)
+		if res != ON:
 			break
-		guard += 1
-	if out.is_empty():
-		out = {"why": "平頂自然貼頂飛行", "th": -PI * 0.5, "v": v, "vel": Vector2(-v, 0.0)}
-	# 脫離軌道後的自由飛行（照 _roof_clamp 的規則夾，才會跟實機一致）
-	var p := Vector2(G.CORNER_TR_X, G.RAIL_FLAT_Y)
-	if float(out["th"]) > -PI * 0.5 + 0.0001:
-		p = pos_at(float(out["th"]))
-	var vel: Vector2 = out["vel"]
-	var fl := PackedVector2Array()
-	fl.append(p)
-	var land := p
+		pts.append(pos_on(st))
+	if res != OUT:
+		return {"ok": false, "why": "力道不足，滑回拉把", "pts": pts, "th": 0.0, "v": 0.0,
+			"vel": Vector2.ZERO, "flight": PackedVector2Array(), "land": Vector2.ZERO}
+	pts.append(G.MOUTH)
+	var rel: Vector2 = st["rel"]
+	var vel := rel
+	var p := G.MOUTH
+	var fl := PackedVector2Array([p])
 	for i in 900:
 		vel.y += grav * dt
+		vel *= 1.0 - G.BALL_DAMP * dt
 		p += vel * dt
-		var cq := _clamp_roof(p, vel)
-		p = cq[0]
-		vel = cq[1]
+		if p.x < G.WALL_LEFT + G.BALL_R and vel.x < 0.0:      # 左牆反彈
+			p.x = G.WALL_LEFT + G.BALL_R
+			vel.x *= -G.SIDE_WALL_BOUNCE
 		fl.append(p)
-		land = p
-		if p.y >= G.FY0:
+		if p.y >= y_end:
 			break
-	if p.x <= G.RAIL_LEFT_X + 1.0 and p.y > G.CORNER_Y:
-		out["why"] = "沿左側內壁落下"
-	var o := {"pts": pts, "ok": true, "land": land}
-	o.merge(out)
-	o["flight"] = fl
-	return o
+	return {"ok": true, "why": "拋物線飛出", "pts": pts, "th": atan2(-rel.y, -rel.x), "v": rel.length(),
+		"vel": rel, "flight": fl, "land": p}

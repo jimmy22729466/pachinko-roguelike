@@ -22,7 +22,7 @@ const BOUNCE_BASE := 0.80        # v4.84：0.75 → 0.80
 const BOUNCE_HIGH := 0.95
 const BOUNCE_HIGH_AT := 0.85
 const BOUNCE_SOFT_AT := 0.30
-const SIDE_WALL_BOUNCE := 0.70   # 左右牆彈性（正面撞牆後剩幾成速度）：0.40 → v4.82 0.60 → v4.84 0.70
+const SIDE_WALL_BOUNCE := G.SIDE_WALL_BOUNCE
 const BOUNCE_FULL := 0.985     # 材質彈性 1.0 時實測的彈回高度（少掉的是空氣阻力）
 # v4.85 固定推力：小豬碰到會碰撞的零件，沿碰撞法線離開的速度至少有這麼快（不夠才補，本來就彈得快的不加）。
 # 分級跟彈回高度同一條線：很彈的推得大力，吸震墊（低於 BOUNCE_SOFT_AT）不推。實際套用在 ball_mgr._push_late
@@ -1168,12 +1168,11 @@ func _build_frame() -> void:
 	var top_r := G.FY0        # v5.4：右牆只守盤面高度；盤面上方的軌道頭部不能擋住發射口
 	_wall(Vector2(G.FX1 + 2.0, (top_r + G.LAND_Y) * 0.5),
 		Vector2(G.FX1 + 2.0, G.LAND_Y), 4.0, SIDE_WALL_BOUNCE)                      # 右牆（補到盤面頂端）
-	_wall(Vector2(G.RAIL_CH_X - G.RAIL_W, (G.CORNER_Y + G.RAIL_BOT) * 0.5),
-		Vector2(G.RAIL_CH_X - G.RAIL_W, G.RAIL_BOT), 3.5, 0.0)                     # 通道內牆（v6.5：反彈 0）
+	_wall(Vector2(G.RAIL_CH_X - G.RAIL_W, (G.LANE_WALL_TOP + G.RAIL_BOT) * 0.5),
+		Vector2(G.RAIL_CH_X - G.RAIL_W, G.RAIL_BOT), 3.5, 0.0)                     # 通道內牆（v6.5：反彈 0；頂端留出飛出的空間）
 	_wall(Vector2(G.RAIL_CH_X + G.RAIL_W, (G.CORNER_Y + G.RAIL_BOT) * 0.5),
 		Vector2(G.RAIL_CH_X + G.RAIL_W, G.RAIL_BOT), 3.5, 0.0)                      # 通道外牆（＝外框內壁右，往上直接接右上圓角）
-	# v6.2：拱門不再用「兩圈圓弧牆」拼（那正是球一離軌就被彈飛的原因）。
-	# 球在拱門上是被貼軌狀態機約束在球心線（ball_mgr._advance_lrail），上方只需要一道保險天花板。
+	# 發射中的球由軌道帶著走（ball_mgr._advance_lrail），離手後屋頂由 ball_mgr._roof_clamp 擋，上方只需要一道保險天花板。
 	_wall(Vector2((G.FX0 + G.RAIL_CH_X + 24.0) * 0.5, G.LAND_Y + G.LAND_H + 6.0),
 		Vector2(G.RAIL_CH_X + 24.0, G.LAND_Y + G.LAND_H + 6.0), 4.0, 0.30)          # 底盤
 

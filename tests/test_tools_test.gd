@@ -275,13 +275,15 @@ func _test_repeat() -> void:
 	t.ball_type = "blade"
 	game.fire()
 	game._launch(0.6)
-	var v1: Vector2 = _ball().get_meta("gvel")
+	# v6.2 起發射是貼軌物理：力道存在 lrail 的初速 v（舊版的 gvel 只剩長頸鹿導引在用）
+	var v1 := float((_ball().get_meta("lrail") as Dictionary)["v"])
 	t.act("recall")
 	t.ball_type = ""
 	_key(KEY_F)
 	var b := _ball()
 	_check("repeat_rail", b != null and String(b.get_meta("btype")) == "blade"
-		and (b.get_meta("gvel") as Vector2).is_equal_approx(v1) and t.ball_type == "", "")
+		and is_equal_approx(v1, G.launch_speed(0.6)) and is_equal_approx(float((b.get_meta("lrail") as Dictionary)["v"]), v1)
+		and t.ball_type == "", "v=%.1f" % v1)
 	t.act("recall")
 	t.drop(Vector2(200, 400), Vector2(0, 300))
 	t.act("recall")
@@ -509,6 +511,9 @@ func _path_of_shot(power: float) -> Array:
 	return [game.shot_paths[game.shot_paths.size() - 1], game.ball_scores[game.ball_scores.size() - 1], t.log_lines.duplicate()]
 
 
+const SEED_POWER := 0.75
+
+
 # 固定種子：同樣的盤面、同樣的投法 → 路線、事件與分數完全一樣（含機率球種、轉盤、2 倍速）。
 # 小豬同一步碰到兩個東西時，引擎解接觸的順序會帶來約 1e-4 的速度誤差，之後會慢慢走樣（引擎限制）；
 # 所以盤面的夥伴彼此隔開一隻小豬的寬度，球種也不用會分裂的
@@ -537,12 +542,12 @@ func _test_seed() -> void:
 	t.save_board(0)
 	t.act("seed")
 	t.ball_type = "lucky"
-	var a: Array = await _path_of_shot(0.7)
-	var b: Array = await _path_of_shot(0.7)
-	var d2: Array = await _path_of_shot(0.7)
+	var a: Array = await _path_of_shot(SEED_POWER)
+	var b: Array = await _path_of_shot(SEED_POWER)
+	var d2: Array = await _path_of_shot(SEED_POWER)
 	_check("seed_repro_later", d2 == a, "分數 %s" % d2[1])
 	t.set_speed(2.0)
-	var c: Array = await _path_of_shot(0.7)
+	var c: Array = await _path_of_shot(SEED_POWER)
 	t.set_speed(1.0)
 	if a != b:
 		for i in mini(a[2].size(), b[2].size()):
@@ -551,10 +556,22 @@ func _test_seed() -> void:
 				break
 	_check("seed_repro", a == b and (a[2] as Array).size() > 12 and game.board.rotors.size() > 0,
 		"盤面 %d 隻　分數 %s／%s　事件 %d 筆" % [n, a[1], b[1], (a[2] as Array).size()])
-	t.seed_val = 9
-	var e: Array = await _path_of_shot(0.7)
+	# 換種子結果要不同：某一條路線可能剛好擲不出差別，所以每個種子各打三種力道，
+	# 任兩個種子的整串路線與事件都不能一樣
+	var runs: Array = []
+	for sv in [1, 9, 3, 4]:
+		t.seed_val = sv
+		var one: Array = []
+		for pw in [0.6, 0.75, 0.85]:
+			one.append(await _path_of_shot(pw))
+		runs.append(one)
 	t.seed_val = 1
-	_check("seed_other", e != a, "分數 %s" % e[1])
+	var same := ""
+	for i in runs.size():
+		for j in range(i + 1, runs.size()):
+			if runs[i] == runs[j]:
+				same += "%d=%d " % [i, j]
+	_check("seed_other", same == "", same + str(runs.map(func(q): return q.map(func(w): return w[1]))))
 	if a != c:
 		for i in mini(a[2].size(), c[2].size()):
 			if a[2][i] != c[2][i]:

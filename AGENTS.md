@@ -82,7 +82,7 @@ one section per version. Read the section for whatever system you touch.
   Placement costs **dispatch points**: a level starts with the school's `dispatch_start`, each later ball adds `dispatch_gain`,
   and unused points carry over up to `place_cap()` (school `dispatch` + `place_extra` + relics).
   Each animal costs `DB.dp(id)` (`dp` field; `cost` is the shop price). Moving a placed animal is free;
-  dragging an animal placed this ball back to the hand refunds it (`return_to_hand`). The placed card leaves the cycle; the rest go to discard on launch.
+  a placed animal leaves the hand at once and cannot be taken back or refunded (v6.9.5). The placed card leaves the cycle; the rest go to discard on launch.
   On a new level, alive board blueprints return to the deck and discard reshuffles in. Unique parts must never duplicate.
   `tests/consume_test.tscn` and `tests/dispatch_test.tscn` guard this.
 - **Determinism:** seed pegs, coins, loadouts, boss modifiers, shop shelves and the deck shuffle (`deck.reseed` at level start) use level-based RNG seeds, so the same level reproduces.

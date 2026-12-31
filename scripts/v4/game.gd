@@ -102,10 +102,11 @@ const TILE_H := 74.0
 const BTN_MAIN := Rect2(250, 1236, 220, 50)
 const INFO_BOX := Rect2(40, 1236, 196, 50)
 const SCORE_BOX := Rect2(484, 1236, 196, 50)
-# v7.1 結算演出：比分跑道（畫面中央偏下的滾動小計）
-const TALLY_PANEL := Rect2(186, 752, 348, 142)
+const TALLY_PANEL := Rect2(120, 700, 480, 210)    # 結算演出時「碰撞總分」移到這裡
 const TSfx = preload("res://scripts/v4/tally_sfx.gd")   # v7.2 結算音效（程序合成）
-const SHOT_BAR := Rect2(40, 1300, 640, 100)   # 算式條（接力 × 聲勢 ＝ 這投分數）：運行與結算時固定在畫面底部
+const TPlan = preload("res://scripts/v4/tally_plan.gd") # 結算演出的節奏表：每一拍停幾秒都在這裡調
+const SHOT_BAR := Rect2(40, 1300, 640, 100)   # 算式條（接力 × 聲勢 ＝ 碰撞總分）：運行與結算時固定在畫面底部
+const MISS_AREA := Rect2(16, 190, 688, 1090)      # 沒進站扣分牌能出現的螢幕範圍：分數牌之下、算式條之上
 # 商店版面（v4.13）
 const SHOP_CARD_W := 300.0
 const SHOP_CARD_H := 148.0
@@ -421,8 +422,18 @@ var drag_quiet := false         # 指標在手牌那一帶（要放回去）→ 
 var ghost_vis := Vector2.ZERO   # 預覽動物目前站在哪（慢慢追上 drag_pos）
 var ghost_step := 0.0           # 走路節拍：有在移動才會累加，停下來就站好
 var ghost_on := false
+var ghost_card: Dictionary = {} # 手上那隻是哪張手牌（記參照，手牌少一張時索引會變）
+var ghost_part := -1            # 或是盤面上的哪一隻
+var ghost_k := 1.0              # 大小：手牌台上是縮小的，拉到盤面才變成原寸
+var ghost_ang := 0.0
+var ghost_face := 1.0
+var ghost_bob := 0.0
+var ghost_moved := false        # 盤面夥伴按下後真的拖動了（還沒動就站在原地）
+var ghost_ptr := Vector2.ZERO
+var ghost_ptr_moved := 0.0
 # v6.9.3：手牌台上的動物會沿著整條手牌台走來走去（純視覺座標；命中判定跟著動物本體走）
-var hand_walk: Array = []       # 每張手牌一格：{x: 腳下絕對 x, tx: 目標 x, wait: 停頓秒數, dir: ±1}
+var hand_walk: Array = []       # 每張手牌一格：{x: 腳下絕對 x, tx: 目標 x, wait: 停頓秒數, dir: ±1, face: 面向, moved／home: 被拖過就以放下的地方為中心晃, dist: 走過的距離, lift: 離地 px}
+var walk_rng := RandomNumberGenerator.new()   # 走動只是畫面：用自己的亂數，不能抽走飛行中球種與事件的全域亂數
 var hand_walk_key := ""         # 手牌內容簽章：換牌就重新排位
 var block_hint := {}            # {check, rect, text}
 var block_hint_t := 0.0
@@ -464,6 +475,10 @@ var pull_drag := false   # true = 玩家正在拖曳拉把
 var hover_idx := -1
 var hover_card := -1
 var tip_pos := Vector2(-1, -1)   # 截圖測試用：指定說明視窗的游標位置
+var hover_pos := Vector2.INF     # 最後一次的指標位置；INF＝不在畫面上。動物會走動，每幀用它重新確認
+var hover_box_x := 0.0           # 手牌說明視窗的中心：打開時定住，動物走動時只有尖角跟著牠
+var ptr_touch := false           # 目前的指標是手指（觸控轉成的滑鼠事件）
+var ptr_up := false              # 手指已經離開螢幕：不再替別隻打開說明
 var state_t := 0.0
 var message := ""
 var message_t := 0.0
@@ -512,6 +527,7 @@ var web_shots: Array = []      # 蜘蛛絲殘影 {a, b, t}
 var zaps: Array = []           # 電擊柵欄的放電（純畫面，HAZ.zap 畫）：{ball, idx, …}，每隻小豬最多一個
 const ZAP_MAX := 6             # 同時最多幾個；超過 ZAP_FULL 個時全部改畫簡化版
 const ZAP_FULL := 2
+var hover_mute := Vector2.INF    # 剛放下的位置：指標離開這裡之前先不跳小豬說明
 var hover_ball := -1           # 游標停在 HUD 球數列上（顯示球種說明）
 var hover_btn := ""            # 游標下可按的按鈕（v4.40）："fire"、"shop:2"、"retry"…；停用的按鈕不算
 var hover_shop := -1           # 游標下的商店零件卡索引（給說明視窗用）
@@ -536,38 +552,52 @@ const HIT_STOP_SCALE := 0.30
 var hit_stop_until := 0
 # v7.0 集球槽＋序列回放（純展示層：不碰物理、不改分數公式）
 var catch_bin: Node2D = null
-var tally_queue: Array = []      # 排隊等回放的球：{total, pmul, pocket, tally, slot}
+# 小豬進站時只收進這裡（一隻一筆），全部離場後才開播。欄位見 _queue_tally()
+var tally_queue: Array = []
+var tally_shot: Dictionary = {}  # 整投最後一拍的資料，開播時填好。欄位見 _shot_final()，另有 balls＝全部小豬的資料
+var tally_gen := 0               # 清場就 +1；await 回來發現號碼變了＝舊局的演出，直接放棄
+var tally_tw: Tween = null       # 進退場過場的 tween（清場時要一起停）
+var last_miss: Dictionary = {}   # 最近一隻沒進站的小豬 {pos, reason, hype, shot}：從即時分數扣掉多少
 var tally_on := false            # 正在播回放
 var tally_skip := false          # 玩家點畫面／按鍵 → 直接跳到加總
-var tally_hits: Dictionary = {}  # 零件索引 -> 剩餘秒數（回放時那隻做 Squash & Stretch）
-# v7.1 獨立結算階段（TALLY）：暗場 → 逐拍點亮 → 跑道滾動 → 爆開 → 才切回 build
-var tally_gate := false          # 這一投的結算演出還沒播完，先不要把畫面切回擺零件
+# 獨立結算階段（TALLY）：算式條的「碰撞總分」移到中央＋暗場 → 逐隻逐項加減 → 這投分數蓋章 → 才切回 build。節奏在 tally_plan.gd
+const TALLY_WAIT := 1.0          # 全部小豬離場後，等幾秒才開始結算演出（state 停在 settle）
+const SETTLE_WAIT := 1.2         # 沒有演出可播時（全部沒進站、測試關），settle 停留幾秒
 var shot_closed := false         # 這一投的 _after_shot() 已經算過（避免結算兩次）
 var tally_dim := 0.0             # 盤面壓暗程度 0..1
-var tally_intro := 0.0           # v7.4 進場進度 0..1：0＝框在底部原位、背景亮；1＝框在中央、背景暗
-var tally_idx := -1              # 正在點亮的那隻動物（board.parts 索引）
-var tally_slot_i := -1           # 正在結算的集球槽格
-var tally_roll := 0.0            # 跑道上滾動中的小計
-var tally_roll_to := 0.0         # 小計要追到的目標值
-var tally_panel_pop := 0.0       # 跑道面板彈一下的殘留
+var tally_intro := 0.0           # 進場進度 0..1：0＝算式條那一格的原位、背景亮；1＝中央、背景暗
+var tally_tier := 1              # 分數輕重 0 小｜1 一般｜2 大或突破（TPlan.TIERS）
+var tally_break := false         # 這一投會突破
+var tally_step: Dictionary = {}  # 正在播的那一步（格式見 TPlan.build）
+var tally_age := 0.0             # 這一步播了幾秒（真實秒數）
+var tally_debt := 0.0            # 上一段等待超出的零頭，從下一段扣回來，短拍才不會被畫面幀數拖長
+var tally_roll := 0.0            # 面板上滾動中的總分
+var tally_roll_from := 0.0
+var tally_roll_to := 0.0
+var tally_tag := {}              # 面板右上角的章 {label, val 大字, n 對總分的影響, cut 是不是扣分, col}
+var tally_tag_t := 0.0           # 章蓋下幾秒了
+var tally_chips: Array = []      # 面板底下的算式小標 [{s, cut}]
 var tally_beam_from := Vector2.ZERO
-var tally_beam_t := 0.0          # 光線從動物飛進跑道
-var tally_beat := 0
-var tally_beats := 0
-var tally_tag := ""              # 跑道上這一拍的標籤（+38／落地 +N／×1.5）
-var tally_mul := 1.0
-var tally_final := 0.0
-var tally_final_t := 0.0         # 最後爆開的殘留秒數
+var tally_beam_t := 0.0          # 光線從那隻小豬飛進面板
+# 沒進站扣分：原地的紅色「-N」牌，加上算式條的碰撞總分從舊值掉到新值
+const MISS_LIFE := 1.5           # 牌子停留秒數
+const MISS_ROLL := 0.55          # 碰撞總分往下掉的秒數
+var miss_fx: Array = []          # [{p 盤面位置, n 扣多少, why, t}]
+var miss_drop := 0.0             # 算式條還沒扣完的量（起點）
+var miss_drop_t := 99.0          # 從扣分起算的秒數
 
 # v7.2 結算音效：全程序合成（tally_sfx.gd），不新增音檔
 var sfx_on := true
 var sfx_debug := false
 var sfx_pool: Array[AudioStreamPlayer] = []
 var sfx_turn := 0
-var sfx_beat: AudioStreamWAV
 var sfx_land: AudioStreamWAV
 var sfx_mul: AudioStreamWAV
 var sfx_big: AudioStreamWAV
+var sfx_loss: AudioStreamWAV
+var sfx_cut: AudioStreamWAV
+var sfx_slam: AudioStreamWAV
+var sfx_win: AudioStreamWAV
 
 
 func _ready() -> void:
@@ -694,6 +724,7 @@ func _refill_hand_test() -> void:
 		if k >= pool.size():
 			break
 		hand.append({"id": String(pool[k]), "placed": false, "part": -1})
+	_sync_hand_walk()
 
 
 func _test_flip(d: int) -> void:
@@ -738,14 +769,7 @@ func start_run(school_id: String) -> void:
 		balls.clear_all()
 	if catch_bin != null:
 		catch_bin.clear_bin()
-	tally_queue.clear()
-	tally_gate = false
-	shot_closed = false
-	tally_dim = 0.0
-	tally_intro = 0.0
-	tally_idx = -1
-	tally_beam_t = 0.0
-	tally_final_t = 0.0
+	_reset_tally()
 	scramble_fx.clear()
 	slides.clear()
 	# v5.0 微子彈時間：開新局一定把時間縮放歸零，免得慢動作卡住整局
@@ -810,14 +834,7 @@ func _start_level() -> void:
 	board.reset()
 	if catch_bin != null:
 		catch_bin.clear_bin()   # v7.0：本關打完，集球槽一起收掉
-	tally_queue.clear()
-	tally_gate = false
-	shot_closed = false
-	tally_dim = 0.0
-	tally_intro = 0.0
-	tally_idx = -1
-	tally_beam_t = 0.0
-	tally_final_t = 0.0
+	_reset_tally()
 	balls.digs.clear()   # 鼴鼠的臨時洞口只在當關有效（換關、開新局都清空）
 	shot_paths.clear()
 	combo_lv = 0
@@ -1387,6 +1404,7 @@ func _refill_hand() -> void:
 	var n := mini(DRAW_PER_BALL, deck.draw_pile.size())
 	for i in n:
 		hand.append({"id": String(deck.draw_pile.pop_back()), "placed": false, "part": -1})
+	_sync_hand_walk()
 
 
 # =====================================================================
@@ -1441,9 +1459,7 @@ func _spawn_shot(pos: Vector2, vel: Vector2, power := 1.0) -> RigidBody2D:
 
 
 # 依拉把力道發射：power 0（最輕）～1（拉到底）
-# v6.2 貼軌物理：球從拉把出發時是「純垂直向上」（vx=0、vy<0），一路被約束在軌道球心線上，
-# 重力只透過切線分量減速；撐不住拱門內壁（v²/ρ < g·n̂）就脫軌變自由落體。
-# 力道只決定初速 → 力道小在拱頂前就掉下來、力道大繞過左肩掉進最左側。
+# 球凍結著沿發射道爬升，在洞口（G.MOUTH）往左上拋出，之後是自由落體；力道越大拋得越左
 func _launch(power: float) -> void:
 	power = clampf(power, 0.0, 1.0)
 	var btype := cur_ball_type()
@@ -1459,8 +1475,8 @@ func _launch(power: float) -> void:
 	ball.set_meta("gpath", [])
 	ball.set_meta("gret", false)
 	var spd: float = G.launch_speed(power)
-	if power < 0.06:
-		# 力道不足（連 1 格都不到）：只給 1 成的力，球爬不到屋頂就滑回拉把（不算一顆球）
+	if power < G.POWER_MIN:
+		# 力道不足（連 1 格都不到）：只給 1 成的力，球爬不到洞口就滑回拉把（不算一顆球）
 		spd = 700.0
 		ball.set_meta("gret", true)
 	ball.set_meta("lrail", {"st": "lane", "s": 0.0, "v": spd})
@@ -1471,12 +1487,23 @@ func _taxed(v: float) -> float:
 	return roundf(v * score_tax) if score_tax < 0.999 else v
 
 
+# 整投的最後一拍：接力 × 已進站聲勢（× 管理費）。入帳與結算演出都用這一份
+#   combo 原始接力｜relay_mul ×接力｜relay 有效接力｜hype 已進站聲勢（＝各隻 total 相加）
+#   gross 扣管理費前｜score_tax 管理費倍率（1.0＝沒有）｜shot 入帳數
+func _shot_final() -> Dictionary:
+	var gross: float = score.shot_score(score.hype_pool)
+	return {
+		"combo": int(score.combo), "relay_mul": float(score.relay_mul), "relay": score.relay(),
+		"hype": float(score.hype_pool), "gross": gross, "score_tax": score_tax, "shot": _taxed(gross),
+	}
+
+
 func _after_shot() -> void:
 	if shot_closed:
 		return          # v7.1：同一投只算一次（結算演出結束時也會呼叫）
 	shot_closed = true
 	# 全部小豬都結算完才算：有效接力 × 已進站聲勢
-	var shot := _taxed(score.shot_score(score.hype_pool))
+	var shot: float = _shot_final()["shot"]
 	if debug:
 		print("SHOT level=%d combo=%d relay=%d hype=%d shot=%d" % [level, score.combo, score.relay(), int(score.hype_pool), int(shot)])
 	level_score += shot
@@ -2337,27 +2364,17 @@ func _process(delta: float) -> void:
 	# v7.4：結算面板在自己那層，跟著主畫面一起重畫
 	if tally_layer != null and (state == "tally" or tally_intro > 0.002 or tally_dim > 0.002):
 		tally_layer.queue_redraw()
-	# v7.0：回放彈跳（Squash & Stretch）倒數，時間到就恢復原狀
-	if not tally_hits.is_empty():
-		var keep: Dictionary = {}
-		for k in tally_hits.keys():
-			var tv := float(tally_hits[k]) - delta
-			if tv > 0.0:
-				keep[k] = tv
-		tally_hits = keep
-	if tally_beam_t > 0.0:
-		tally_beam_t = maxf(0.0, tally_beam_t - delta)
-	if tally_panel_pop > 0.0:
-		tally_panel_pop = maxf(0.0, tally_panel_pop - delta * 3.4)
-	if tally_final_t > 0.0:
-		tally_final_t = maxf(0.0, tally_final_t - delta)
+	var real_dt := delta / maxf(0.01, Engine.time_scale)   # 演出照真實秒數走，不受頓幀殘留影響
+	tally_beam_t = maxf(0.0, tally_beam_t - real_dt)
+	_tick_miss(real_dt)
 	if state == "tally":
-		tally_dim = minf(1.0, tally_dim + delta * 5.5)
-		tally_roll = lerpf(tally_roll, tally_roll_to, clampf(delta * 13.0, 0.0, 1.0))
-		if absf(tally_roll - tally_roll_to) < 0.7:
-			tally_roll = tally_roll_to
+		tally_dim = minf(1.0, tally_dim + real_dt * 5.5)
+		tally_age += real_dt
+		tally_tag_t += real_dt
+		var rk := clampf(tally_age / clampf(float(tally_step.get("sec", 0.0)) * 0.7, 0.05, 0.22), 0.0, 1.0)
+		tally_roll = lerpf(tally_roll_from, tally_roll_to, 1.0 - (1.0 - rk) * (1.0 - rk))
 	else:
-		tally_dim = maxf(0.0, tally_dim - delta * 5.0)
+		tally_dim = maxf(0.0, tally_dim - real_dt * 5.0)
 	message_t = maxf(0.0, message_t - delta)
 	block_hint_t = maxf(0.0, block_hint_t - delta)
 	intro_t = maxf(0.0, intro_t - delta)
@@ -2396,6 +2413,7 @@ func _process(delta: float) -> void:
 	# v6.9.1：擺放預覽的動物自己走到指標那裡（只是畫面上走，放手仍落在 drag_pos）
 	_tick_ghost_walk(delta)	# 保險：任何時候回到擺盤卻沒手牌，就從抽牌堆／棄牌堆補滿，不會卡住空手
 	_tick_hand_walk(delta)	# v6.9.3：手牌台上的動物沿著檯面走來走去
+	_refresh_hover()
 	if state == "build" and hand.is_empty() and deck != null and deck.total_cards() > 0 \
 			and (test_mode or hand_placed_ball == 0):
 		_refill_hand()
@@ -2415,7 +2433,12 @@ func _process(delta: float) -> void:
 				balls.end_flight()
 		"settle":
 			_collect_coins()
-			if state_t > 1.2:
+			if balls.alive_count() > 0:
+				state = "flying"   # 保險：離場後又有小豬生出來，等牠也離場再重新計時
+			elif not tally_queue.is_empty():
+				if state_t >= TALLY_WAIT:
+					_start_tally()
+			elif state_t > SETTLE_WAIT:
 				_after_shot()
 		"levelclear":
 			if state_t > LEVELCLEAR_WAIT:
@@ -3593,7 +3616,8 @@ func on_ball_returned() -> void:
 
 func on_ball_landed(pos: Vector2, total: float, pocket: Dictionary, pmul: float) -> void:
 	var col := C_NEON
-	var label := "聲勢 +%d（%s）" % [int(total), _slot_text(snappedf(pmul, 0.01))]
+	# 終點站倍率留到結算演出才揭曉；測試關沒有演出，照舊直接寫出來
+	var label := ("聲勢 +%d（%s）" % [int(total), _slot_text(snappedf(pmul, 0.01))]) if test_mode else "進站！"
 	if pmul >= 1.49:
 		col = _slot_color(pmul)
 	elif pmul < 0.99:
@@ -3606,47 +3630,81 @@ func on_ball_landed(pos: Vector2, total: float, pocket: Dictionary, pmul: float)
 	_add_float(Vector2(pos.x, G.LAND_Y - 40.0), label, col, 17)
 
 
-# v7.0：小豬進終點洞口 → 排進那一格的集球槽，然後排隊做「路徑序列回放」
-func on_ball_caught(ball: Node2D, x: float, total: float, pocket: Dictionary, pmul: float, tally: Array) -> void:
+# v7.0：小豬進終點洞口 → 排進那一格的集球槽，並收下「路徑序列回放」的資料。
+#   這裡不切狀態：其他小豬照飛，全部離場後才由 settle 開播
+func on_ball_caught(ball: Node2D, x: float, total: float, pocket: Dictionary, pmul: float, tally: Array,
+		parts: Dictionary = {}) -> void:
 	if catch_bin == null:
 		if is_instance_valid(ball):
 			ball.queue_free()
 		return
 	var slot: int = catch_bin.slot_of(x)
 	catch_bin.catch_ball(ball, slot, total)
-	# v7.1：只有「真的在發射流程裡」才進獨立結算階段；
-	#        測試腳本手動結算（state 不是 flying／settle）維持舊行為，不卡住流程
-	var real_shot := state == "flying" or state == "settle"
-	if test_mode or not real_shot:
+	parts = parts.merged({"btype": String(ball.get_meta("btype", "basic"))})
+	if parts.is_empty():
+		# 舊呼叫端（截圖腳本）只給總數：當成全部是撞擊聲勢
+		parts = {"raw": total / maxf(0.01, pmul), "pmul": pmul, "total": total}
+	_queue_tally(slot, pocket, tally, parts)
+
+
+# 救生圈撈回來的小豬：不進集球槽，但一樣有聲勢，也要有一筆演出資料
+func on_ball_saved(ball: Node2D, parts: Dictionary, tally: Array) -> void:
+	_queue_tally(catch_bin.slot_of(ball.position.x) if catch_bin != null else 0, {}, tally,
+		parts.merged({"btype": String(ball.get_meta("btype", "basic"))}), true)
+
+
+# 收下一隻小豬的演出資料：
+#   tally  每次碰撞 [{idx, id, at, add, ms}]，最多 40 筆
+#   other  沒記在 tally 裡的撞擊聲勢（動物效果、超過 40 筆的、設施扣分），可能是負的；raw ＝ Σadd + other
+#   base 落地基礎分｜extra 洞口與道具的落地加成
+#   ball_mult 小豬倍率｜pmul 洞口（格子）倍率｜settle_mul 球種｜split_mul 分身折扣｜carry_mul 搬運
+#   total ＝ (raw + base + extra) × 以上五個倍率 ＝ 加進 hype_pool 的聲勢（公式在 ball_mgr.value_parts）
+#   hits 碰撞次數｜slot 第幾格｜pocket 洞口零件（沒有＝{}）｜saved 是不是救生圈撈回來的｜btype 球種
+func _queue_tally(slot: int, pocket: Dictionary, tally: Array, parts: Dictionary, saved := false) -> void:
+	# v7.1：只有「真的在發射流程裡」才排演出；測試腳本手動結算（state 不是 flying／settle）與測試關不播
+	if test_mode or not state in ["flying", "settle"]:
 		return
-	tally_queue.append({"total": total, "pmul": pmul, "pocket": pocket.duplicate(),
-		"tally": tally.duplicate(), "slot": slot})
-	tally_gate = true
+	var q := {"raw": 0.0, "base": 0.0, "extra": 0.0, "hits": tally.size(), "ball_mult": 1.0, "pmul": 1.0,
+		"settle_mul": 1.0, "split_mul": 1.0, "carry_mul": 1.0, "total": 0.0, "btype": "basic"}
+	q.merge(parts, true)
+	var other := float(q["raw"])
+	for e in tally:
+		other -= float((e as Dictionary).get("add", 0.0))
+	q.merge({"tally": tally.duplicate(true), "other": other, "slot": slot, "pocket": pocket.duplicate(), "saved": saved})
+	tally_queue.append(q)
+
+
+# 清場（開新局、換關）：丟掉還沒播完的演出，還卡在 await 的舊協程回來後會自己放棄
+func _reset_tally() -> void:
+	tally_gen += 1
+	if tally_tw != null:
+		tally_tw.kill()
+		tally_tw = null
+	tally_queue.clear()
+	tally_shot = {}
+	tally_on = false
+	tally_skip = false
 	shot_closed = false
+	tally_dim = 0.0
+	tally_intro = 0.0
+	tally_step = {}
+	tally_beam_t = 0.0
+	miss_fx.clear()
+	miss_drop_t = 99.0
+
+
+# 全部小豬離場又等完 TALLY_WAIT：開始演出。這時接力與聲勢都不會再變
+func _start_tally() -> void:
 	state = "tally"
 	state_t = 0.0
-	tally_skip = false
-	_pump_tally()
-
-
-func tally_skip_all() -> void:
-	tally_queue.clear()
-	tally_skip = true
-
-
-func _pump_tally() -> void:
-	if tally_on or tally_queue.is_empty():
-		return
-	tally_on = true
-	while not tally_queue.is_empty():
-		var q: Dictionary = tally_queue.pop_front()
-		await _run_tally(q)
-	tally_on = false
-	# v7.1：整套演出播完才放行——切回擺零件由 _after_shot() 負責
-	if tally_gate:
-		tally_gate = false
-		shot_closed = false
-		_after_shot()
+	tally_shot = _shot_final()
+	tally_shot["balls"] = tally_queue.duplicate()
+	var shot := float(tally_shot["shot"])
+	tally_break = level_score < target and level_score + shot >= target
+	tally_tier = TPlan.tier_of(shot, target, tally_break)
+	tally_shot["steps"] = TPlan.build(tally_shot["balls"],
+		func(h: float) -> float: return _taxed(score.shot_score(h)), shot, tally_tier)
+	_run_tally(tally_shot["steps"])
 
 
 # v7.4：結算演出中（含進場／退場過場）→ 球的拖尾先收掉，畫面才乾淨
@@ -3654,7 +3712,6 @@ func tally_presenting() -> bool:
 	return state == "tally" or tally_intro > 0.002
 
 
-# 演出用的等待：可以被玩家點畫面／按鍵快轉（回傳後 _run_tally 自己看 tally_skip 決定要不要跳過）
 # v7.2 音效池：6 個播放器輪流用，拍子密集時才不會互相切斷
 func _init_sfx() -> void:
 	for i in 6:
@@ -3663,10 +3720,13 @@ func _init_sfx() -> void:
 		ap.process_mode = Node.PROCESS_MODE_ALWAYS
 		add_child(ap)
 		sfx_pool.append(ap)
-	sfx_beat = TSfx.beat_stream()
 	sfx_land = TSfx.land_stream()
 	sfx_mul = TSfx.mult_stream()
 	sfx_big = TSfx.big_stream()
+	sfx_loss = TSfx.loss_stream()
+	sfx_cut = TSfx.cut_stream()
+	sfx_slam = TSfx.slam_stream()
+	sfx_win = TSfx.win_stream()
 
 
 func _play_tally_sfx(stream: AudioStream, pitch := 1.0, vol := -9.0) -> void:
@@ -3682,24 +3742,18 @@ func _play_tally_sfx(stream: AudioStream, pitch := 1.0, vol := -9.0) -> void:
 		print("SFX pitch=%.3f vol=%.1f t=%.2f" % [ap.pitch_scale, vol, Time.get_ticks_msec() / 1000.0])
 
 
-# 排程取第 i 拍；超出範圍就給預設值（拍數比排程多時仍然有聲音）
-func _sched_at(sched: Array, i: int) -> Dictionary:
-	if i >= 0 and i < sched.size():
-		return sched[i]
-	return {"delay": TSfx.T0, "pitch": 1.0, "play_sfx": true}
-
-
-# v7.4：結算進場／退場的過場 tween（TRANS_CUBIC；進場 EASE_OUT、退場 EASE_IN）
-#   target 0＝框回到底部「這投分數」原位＋背景亮；1＝框滑到畫面中央＋背景暗
-func _tally_intro_to(target: float, dur: float, ease_in := false) -> void:
+# 進場／退場的過場 tween（TRANS_CUBIC）：0＝框在底部原位＋背景亮；1＝框在中央＋背景暗
+func _tally_intro_to(target: float, dur: float, how := Tween.EASE_IN_OUT) -> void:
 	var from := tally_intro
 	if absf(from - target) < 0.001:
 		tally_intro = target
 		queue_redraw()
 		return
 	var tw := create_tween()
+	tally_tw = tw
+	tw.set_ignore_time_scale(true)
 	tw.set_trans(Tween.TRANS_CUBIC)
-	tw.set_ease(Tween.EASE_IN if ease_in else Tween.EASE_OUT)
+	tw.set_ease(how)
 	tw.tween_method(func(v: float) -> void:
 		tally_intro = v
 		queue_redraw()
@@ -3720,159 +3774,185 @@ func _tally_intro_to(target: float, dur: float, ease_in := false) -> void:
 			return
 
 
-# 「本投小計」框當前位置：tally_intro 0→1 就從底部「這投分數」框滑到中央
+# 結算面板現在的位置：進場從算式條的「碰撞總分」那一格出發，退場縮回右下角的分數盒
 func _tally_panel_rect() -> Rect2:
 	var k := clampf(tally_intro, 0.0, 1.0)
-	return Rect2(SCORE_BOX.position.lerp(TALLY_PANEL.position, k),
-		SCORE_BOX.size.lerp(TALLY_PANEL.size, k))
+	var from := _tally_home()
+	return Rect2(from.position.lerp(TALLY_PANEL.position, k), from.size.lerp(TALLY_PANEL.size, k))
 
 
+func _tally_home() -> Rect2:
+	return SCORE_BOX if _tally_done() else (_shot_cells(score_tax < 0.999).back() as Rect2)
+
+
+# 已經蓋出總分（面板標題換成「這投分數」）
+func _tally_done() -> bool:
+	return String(tally_step.get("k", "")) == "total"
+
+
+# 演出用的等待（真實秒數）：玩家快轉就提早回來，由 _run_tally 看 tally_skip 處理
 func _wait_tally(sec: float) -> void:
-	var left := sec
+	var left := sec + tally_debt
 	while left > 0.0:
 		await get_tree().process_frame
-		left -= get_process_delta_time()
+		left -= get_process_delta_time() / maxf(0.01, Engine.time_scale)
 		if tally_skip:
+			tally_debt = 0.0
 			return
+	tally_debt = maxf(left, -0.05)
 
 
-# 序列回放：照這顆球的 hit_log 一拍一拍點亮動物、跳數字，最後一拍才打上終點倍率與總分。
-#   只讀資料＋噴特效／浮字，分數在落地那一刻就入帳了（物理與可重現性不變）。
-func _run_tally(q: Dictionary) -> void:
+# 照節奏表播完整投，才放行 _after_shot() 入帳（只讀資料，不改分數）。
+#   第一次快轉：跳到總分，至少停 SKIP_HOLD 秒；再快轉一次：立刻收場
+func _run_tally(steps: Array) -> void:
+	var gen := tally_gen
+	tally_on = true
 	tally_skip = false
-	var tally: Array = q["tally"]
-	var total := float(q["total"])
-	var pmul := float(q["pmul"])
-	var slot := int(q["slot"])
-	var sum_add := 0.0
-	var beat := 0
-	tally_roll = 0.0
-	tally_roll_to = 0.0
-	tally_beat = 0
-	tally_beats = tally.size()
-	tally_tag = ""
-	tally_mul = pmul
-	tally_final = total
-	tally_slot_i = slot
-	tally_idx = -1
-	tally_final_t = 0.0
-	tally_panel_pop = 0.0
-	# v7.2：先排好拍子（節奏＋音高）。tally_sfx.build_schedule()：0.35 起、每拍 ×0.78 加速、
-	#   最短 0.06、整段上限 2.4 秒；音高每拍升一個半音（上限 18 個半音）
-	#   音效就在動物亮起的那一幀播（不是另外開固定計時器），所以聽到的每一下都對得到畫面
-	var steps: Array = []
-	for e in tally:
-		var se: Dictionary = (e as Dictionary).duplicate()
-		se["kind"] = "normal"
-		steps.append(se)
-	var rest_pre := total / maxf(0.01, pmul)
-	for e in tally:
-		rest_pre -= float((e as Dictionary).get("add", 0.0))
-	if rest_pre > 0.5:
-		steps.append({"kind": "pocket", "add": rest_pre, "idx": -1})
-	if absf(pmul - 1.0) > 0.001:
-		steps.append({"kind": "mult", "add": 0.0, "idx": -1})
-	var sched: Array = TSfx.build_schedule(steps)
-	# v7.4 進場過場（0.5s）：底部「這投分數」框滑到畫面中央＋背景同步漸暗，框微放大後回正
+	tally_debt = 0.0
+	tally_roll_to = float(steps[0]["to"])
+	tally_tag = {}
+	tally_chips = []
 	tally_intro = 0.0
-	queue_redraw()
-	await _tally_intro_to(1.0, 0.5)
-	# 到位後微停 0.15s，讓視線完全鎖定中央，才開始第 1 拍
-	await _wait_tally(0.15)
-	for e in tally:
+	for st in steps:
+		_tally_show(st)
+		if String(st["k"]) == "move":
+			await _tally_intro_to(1.0, float(st["sec"]))
+		else:
+			await _wait_tally(float(st["sec"]))
+		if gen != tally_gen:
+			return
 		if tally_skip:
 			break
-		var d: Dictionary = e
-		var add := float(d.get("add", 0.0))
-		var at: Vector2 = d["at"]
-		var pi := int(d.get("idx", -1))
-		tally_idx = pi
-		tally_hits[pi] = 0.34            # 這隻動物彈一下（遮罩上層單獨重畫）
-		tally_beam_from = at
-		tally_beam_t = 0.22              # 一道光從動物飛進跑道
-		tally_roll_to += add
-		tally_tag = "+%d" % maxi(1, int(round(add)))
-		tally_panel_pop = 1.0
-		sum_add += add
-		beat += 1
-		tally_beat = beat
-		# 動物身上只留一小圈火花；數字／金色字／音效字全部在跑道上，且一句比一句大（代替音高上揚）
-		_add_fx(at, Vector2.ZERO, 0.30, COMIC.YEL, 26.0, "ring")
-		_add_sfx(at + Vector2(0, -30), "", COMIC.YEL, 16 + mini(12, beat * 2))
-		var sc := _sched_at(sched, beat - 1)
-		var gap := float(sc.get("delay", 0.12))
-		if not tally_queue.is_empty():
-			gap *= 0.5                   # 後面還有球排隊：加速，別卡住下一發
-		if not tally_skip and bool(sc.get("play_sfx", true)):
-			_play_tally_sfx(sfx_beat, float(sc.get("pitch", 1.0)), -10.0)
-		await _wait_tally(gap)
-	# 落地基礎分＋其他加成：補成一拍，讓小計一路滾到「進洞前的總額」
-	var rest := total / maxf(0.01, pmul) - sum_add
-	if rest > 0.5 and not tally_skip:
-		# 連擊播完先停 0.25 秒（滾動小計先閃一下），才跳出「落地 +N」
-		await _wait_tally(0.25)
-		tally_idx = -1
-		tally_roll_to += rest
-		tally_tag = "落地 +%d" % int(round(rest))
-		tally_panel_pop = 1.0
-		tally_beam_from = catch_bin.slot_center(slot) + Vector2(0, -16)
-		tally_beam_t = 0.22
-		_play_tally_sfx(sfx_land, 1.0, -8.0)
-		await _wait_tally(float(_sched_at(sched, tally.size()).get("delay", 0.16)))
-	# 終點洞口倍率：跑道上跳出 ×N，停一下
-	if absf(pmul - 1.0) > 0.001 and not tally_skip:
-		tally_tag = ("×%d" % int(round(pmul))) if absf(pmul - roundf(pmul)) < 0.02 else ("×%.2f" % pmul)
-		tally_panel_pop = 1.3
-		_add_fx(catch_bin.slot_center(slot), Vector2.ZERO, 0.5, _slot_color(pmul), 34.0, "ring")
-		_add_shake(SHAKE_HIT * 0.4)
-		_play_tally_sfx(sfx_mul, clampf(pmul, 0.75, 1.6), -7.0)
-		await _wait_tally(maxf(0.35, float(_sched_at(sched, tally.size() + 1).get("delay", 0.41))))
-	# 最後一拍：小計爆開、停 0.2 秒，才把總分飛進頂部記分板
-	tally_idx = -1
-	tally_tag = ""
-	tally_roll_to = total
-	tally_roll = maxf(tally_roll, total * 0.5)
-	tally_final_t = 0.65
-	tally_panel_pop = 1.7
-	if not tally_skip:
-		_add_shake(SHAKE_BIG)
-		_add_fx(TALLY_PANEL.get_center(), Vector2.ZERO, 0.6, C_WARM, 48.0, "ring")
-		_play_tally_sfx(sfx_big, 1.0, -6.0)
-		await _wait_tally(0.24)
-	_add_float(Vector2(SCORE_BOX.get_center().x, SCORE_BOX.position.y + 26.0), "+%d" % int(total), C_NEON, 26)
-	_add_fx(Vector2(SCORE_BOX.get_center().x, SCORE_BOX.position.y + 34.0), Vector2.ZERO, 0.5, C_NEON, 26.0, "ring")
-	await _wait_tally(0.3)
-	tally_idx = -1
-	tally_tag = ""
-	# v7.4 退場過場（0.25s）：背景漸亮、中央框滑回底部原位；沒有下一顆在排隊才收，切回 build 由 _after_shot 負責
-	if tally_queue.is_empty():
-		await _tally_intro_to(0.0, 0.25, true)
+	if tally_skip:
+		tally_skip = false
+		tally_intro = 1.0
+		tally_dim = 1.0
+		if String(tally_step["k"]) != "total":
+			_tally_show(steps.back())
+		await _wait_tally(TPlan.SKIP_HOLD - tally_age)   # 總分已經看夠久就直接收
+		if gen != tally_gen:
+			return
+	var quick := tally_skip
+	tally_skip = false
+	await _tally_intro_to(0.0, TPlan.OUT_QUICK if quick else float(TPlan.TIERS[tally_tier]["out"]), Tween.EASE_IN)
+	if gen != tally_gen:
+		return
+	tally_on = false
+	tally_queue.clear()
+	_after_shot()
 
 
-# 回放彈跳的強度（1 ＝ 剛被點到）
-func _tally_pop(i: int) -> float:
-	var t := float(tally_hits.get(i, 0.0))
-	if t <= 0.0:
-		return 0.0
-	return clampf(t / 0.34, 0.0, 1.0)
+# 進入某一步：更新面板數字、章、亮出的小豬與格子，放音效與特效。停多久由 _run_tally 等
+func _tally_show(st: Dictionary) -> void:
+	tally_step = st
+	tally_age = 0.0
+	tally_roll_from = tally_roll_to
+	tally_roll_to = float(st["to"])
+	tally_roll = tally_roll_from
+	var tr: Dictionary = TPlan.TIERS[tally_tier]
+	var db := float(tr["db"])
+	var shake := float(tr["shake"])
+	match String(st["k"]):
+		"hold":
+			tally_chips = [{"s": "碰撞 %d" % roundi(tally_roll_to), "cut": false}]
+			_play_tally_sfx(sfx_land, 0.8, -12.0)
+		"look":   # 屏息時章還留著，讓人看得完，蓋總分才收
+			tally_tag = {}
+		"add", "mul":
+			var n := float(st["n"])
+			var minus := n < 0.0
+			var ns := "%+d" % roundi(n)
+			var m := float(st.get("m", 1.0))
+			var mul: bool = st["k"] == "mul"
+			var val := _slot_text(snappedf(m, 0.01)) if mul else ns
+			tally_tag = {"label": st["label"], "val": val, "n": ns if mul else "", "cut": minus,
+				"col": _slot_color(m) if mul else Color("#ffe9b8")}
+			tally_tag_t = 0.0
+			tally_chips.append({"s": "%s %s" % [val if mul else String(st["label"]), ns], "cut": minus})
+			if minus:
+				_play_tally_sfx(sfx_cut, 1.0, -7.0 + db)          # 折扣：悶一聲，不震動、不放特效
+				return
+			tally_beam_t = 0.18
+			tally_beam_from = _tally_pig_pos(st)
+			if mul:
+				_play_tally_sfx(sfx_mul, clampf(m, 0.9, 1.6) * 0.8, -5.0 + db)
+				_play_tally_sfx(sfx_slam, 1.25, -9.0 + db)
+				_add_shake(SHAKE_BIG * minf(1.0, 0.5 + 0.2 * m) * shake)
+				_add_fx(tally_beam_from, Vector2.ZERO, 0.5, _slot_color(m), 46.0, "ring")
+			else:
+				_play_tally_sfx(sfx_land, 1.0, -8.0 + db)
+		"total":
+			tally_tag = {}
+			_play_tally_sfx(sfx_slam, 1.15 - 0.15 * float(tally_tier), -7.0 + db)
+			if float(tally_shot["shot"]) > 0.0:
+				_play_tally_sfx(sfx_win if tally_break else sfx_big, 1.0, -8.0 + db)
+			_add_shake(SHAKE_BIG * shake)
+			if tally_tier == 2:
+				for i in 10:
+					var a := TAU * float(i) / 10.0 + 0.3
+					_add_fx(TALLY_PANEL.get_center(), Vector2(cos(a), sin(a)) * 760.0, 0.7,
+						[COMIC.YEL, COMIC.RED, COMIC.CREAM][i % 3], 15.0, "star")
+
+
+# 正在算的那隻小豬落在哪一格（螢幕上要框起來的範圍）；洞口動物蓋住的格子框整隻動物
+func _tally_slot_rect(st: Dictionary) -> Rect2:
+	var q: Dictionary = tally_shot["balls"][int(st["i"])]
+	var pk: Dictionary = q["pocket"]
+	var w: float = catch_bin.slot_w()
+	var r := Rect2(G.FX0 + float(q["slot"]) * w, G.LAND_Y - 16.0, w, G.LAND_H + 16.0)   # 槽牌高出木板線，框要包住上面的倍率
+	if not pk.is_empty():
+		var rr: Rect2 = board.rect_of(pk)
+		r = Rect2(rr.position.x, G.LAND_Y - 18.0, rr.size.x, G.LAND_H + 18.0)
+	return r
+
+
+func _tally_pig_pos(st: Dictionary) -> Vector2:
+	var r := _tally_slot_rect(st)
+	return Vector2(clampf(r.get_center().x, G.FX0 + 30.0, G.FX1 - 30.0), r.position.y - 52.0)
+
+
+# 面板上的大數字。最後停在 tally_shot.shot（＝實際入帳）
+func tally_text() -> String:
+	return str(roundi(float(tally_shot["shot"]) if _tally_done() else tally_roll))
 
 
 # 沒落進底部終點站（出界、逾時、卡住）：這隻小豬 0 聲勢（v4.50）
-func on_ball_missed(pos: Vector2, reason: String) -> void:
+#   lost_hype 牠離場前的暫估聲勢｜lost_shot 整投即時分數（_live_shot）因此少了多少；都只是暫估，沒動已進站的聲勢
+func on_ball_missed(pos: Vector2, reason: String, lost_hype := 0.0, lost_shot := 0.0) -> void:
 	miss_total += 1
+	last_miss = {"pos": pos, "reason": reason, "hype": lost_hype, "shot": lost_shot}
 	if _has_relic_eff("scar_pts"):
 		_relic_pulse_eff("scar_pts", "傷疤多 1")
-	var at := Vector2(clampf(pos.x, G.FX0 + 60.0, G.FX1 - 60.0), clampf(pos.y, 200.0, G.LAND_Y - 40.0))
+	var why := "沒進終點站"
 	if reason == balls.SETTLE_SEALED:
-		_add_float(at, "封條！沒進站  0", C_BOSS_RED, 17)
-		_add_fx(Vector2(pos.x, G.LAND_Y + 18.0), Vector2.ZERO, 0.45, C_BOSS_RED, 30.0, "ring")
-		return
-	if reason == balls.SETTLE_STUCK:
-		# v4.68：推滿救援還卡住，在小豬原地爆一圈、寫清楚是「卡住」被沒收
-		_add_float(at, "卡住沒收  0", COMIC.RED, 17)
-		_add_fx(pos, Vector2.ZERO, 0.5, COMIC.RED, 28.0, "ring")
-		return
-	_add_float(at, "沒進終點站  0", COMIC.RED, 17)
+		why = "封條擋住"
+	elif reason == balls.SETTLE_STUCK:
+		why = "卡住沒收"
+	var n := maxi(0, roundi(lost_shot))
+	if test_mode:
+		tools.on_float(why + ("" if n == 0 else " -%d" % n))
+	var ring := Vector2(pos.x, G.LAND_Y + 18.0) if reason == balls.SETTLE_SEALED else pos
+	_add_fx(ring, Vector2.ZERO, 0.5, C_BOSS_RED, 30.0, "ring")
+	miss_fx.append({"p": pos, "n": n, "why": why, "t": 0.0})
+	if n > 0:
+		miss_drop = _miss_left() + float(n)      # 前一次還沒掉完的接著一起掉
+		miss_drop_t = 0.0
+		_play_tally_sfx(sfx_loss, 1.0, -8.0)
+		_add_shake(SHAKE_HIT)
+
+
+# 算式條的碰撞總分還沒掉完的量
+func _miss_left() -> float:
+	var k := clampf(1.0 - miss_drop_t / MISS_ROLL, 0.0, 1.0)
+	return miss_drop * k * k
+
+
+func _tick_miss(dt: float) -> void:
+	miss_drop_t += dt
+	for i in range(miss_fx.size() - 1, -1, -1):
+		miss_fx[i]["t"] = float(miss_fx[i]["t"]) + dt
+		if float(miss_fx[i]["t"]) >= MISS_LIFE:
+			miss_fx.remove_at(i)
 
 
 # =====================================================================
@@ -3883,14 +3963,16 @@ func _unhandled_input(event: InputEvent) -> void:
 	if zoo != null and zoo.is_open():
 		zoo.input_event(event)
 		return
-	# v7.0 序列回放中：點畫面或按鍵 → 直接跳到加總（快轉防呆，別卡住下一發）
-	if tally_on:
+	# 結算演出中：點畫面或按鍵 → 快轉（見 _run_tally）。F2 照常切測試關；滾輪與長按重複不算
+	if tally_on and not (event is InputEventKey and event.keycode == KEY_F2):
 		if event is InputEventMouseButton or event is InputEventScreenTouch:
 			if event.pressed:
-				tally_skip = true
+				if event is InputEventScreenTouch or event.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
+					tally_skip = true
 				return
 		elif event is InputEventKey and event.pressed:
-			tally_skip = true
+			if not event.echo:
+				tally_skip = true
 			return
 	if event is InputEventKey and event.pressed and not event.echo:
 		# v5.1 隱藏測試關：F2 任何時候都有效（含序章、標題畫面）
@@ -3999,6 +4081,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				if _zoo_ok():
 					_zoo_open()
 				return
+	if event is InputEventMouse:
+		ptr_touch = event.device == InputEvent.DEVICE_ID_EMULATION
+		ptr_up = ptr_touch and event is InputEventMouseButton and not event.pressed
 	if event is InputEventMouseButton:
 		if event.button_index == MOUSE_BUTTON_LEFT:
 			if event.pressed:
@@ -4056,27 +4141,88 @@ func _plunger_rect() -> Rect2:
 	return Rect2(G.RAIL_CH_X - 42.0, G.KNOB_Y - 40.0, 84.0, 170.0)
 
 
+# 指標離開視窗：說明與高亮一起收掉，不留在最後的位置
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_MOUSE_EXIT and is_node_ready():
+		_clear_hover()
+
+
+func _clear_hover() -> void:
+	_update_hover(Vector2(-9999, -9999))
+	hover_pos = Vector2.INF
+
+
+# 指標下面是哪一隻：x＝盤面零件、y＝手牌，沒有就是 -1。看的是現在畫出來的身體，不是格子
+func _animal_under(pos: Vector2) -> Vector2i:
+	if state != "build" or drag_idx >= 0 or move_idx >= 0 or (test_mode and tools.covers(pos)) or _pig_at(pos) >= 0:
+		return Vector2i(-1, -1)
+	var hp := _part_hit(pos)
+	return Vector2i(hp, -1 if hp >= 0 else _hand_hit(pos))
+
+
+# 待命小豬列畫到第幾隻為止。測試關球數是 ∞：只畫接下來 8 顆
+func _ball_row_end() -> int:
+	return mini(balls_max, ball_index + 8) if test_mode else balls_max
+
+
+func _pig_at(pos: Vector2) -> int:
+	if state == "select" or state == "prologue" or pos.y < 986.0 or pos.y > 1040.0:
+		return -1
+	for i in range(ball_index, _ball_row_end()):
+		if _ball_dot_pos(i).distance_to(pos) <= 24.0:
+			return i
+	return -1
+
+
+# 指標沒動，但底下的動物會自己走開或走過來：每幀重新確認一次。
+# 剛放下、手指已離開時只收不開，免得說明自己跳出來
+func _refresh_hover() -> void:
+	if hover_pos == Vector2.INF or tip_pos.x >= 0.0 or (zoo != null and zoo.is_open()):
+		return
+	if state != "build":
+		if hover_idx >= 0 or hover_card >= 0 or hover_seal >= 0:
+			_update_hover(hover_pos)
+		return
+	var now := _animal_under(hover_pos)
+	if now == Vector2i(hover_idx, hover_card):
+		return
+	if hover_mute == Vector2.INF and not ptr_up:
+		_update_hover(hover_pos)
+		return
+	if now.x != hover_idx:
+		hover_idx = -1
+	if now.y != hover_card:
+		hover_card = -1
+	queue_redraw()
+	overlay.queue_redraw()
+
+
 # 游標懸浮：找出滑鼠下的零件或手牌，用來跳功能說明
 func _update_hover(pos: Vector2) -> void:
+	hover_pos = pos
 	var hp := -1
 	var hc := -1
 	var hb := -1
 	var hsl := -1
 	# 指標在測試工具面板上：蓋住的盤面、手牌、球種托盤都沒有反應
 	var under := test_mode and bool(tools.covers(pos))
+	# 拖著夥伴時什麼說明都不跳；剛放下、指標還沒移開時，小豬說明也先不跳
+	var dragging := drag_idx >= 0 or move_idx >= 0
+	if dragging:
+		hover_mute = pos
+	elif hover_mute != Vector2.INF and pos.distance_to(hover_mute) > TAP_MAX_DIST:
+		hover_mute = Vector2.INF
 	if state == "build" and not under:
-		if drag_idx < 0 and move_idx < 0:
-			hp = _part_at(pos)
-			if hp < 0:
-				hc = _hand_at(pos)
+		if not dragging:
+			var au := _animal_under(pos)
+			hp = au.x
+			hc = au.y
 			# 被封條封住的終點站格子也有說明（v4.59）
-			if hp < 0 and hc < 0 and pos.y >= G.LAND_Y and pos.y <= G.LAND_Y + G.LAND_H \
+			if hp < 0 and hc < 0 and pos.y >= SLOT_TOP and pos.y <= G.LAND_Y + G.LAND_H \
 					and pos.x >= G.FX0 and pos.x <= G.FX1 and board.slot_sealed(pos.x):
 				hsl = board.slot_index(pos.x)
-	if not under and state != "select" and state != "prologue" and pos.y >= 986.0 and pos.y <= 1040.0:
-		for i in range(ball_index, balls_max):
-			if _ball_dot_pos(i).distance_to(pos) <= 24.0:
-				hb = i
+	if not under and hover_mute == Vector2.INF:
+		hb = _pig_at(pos)
 	var hbtn := _btn_at(pos)
 	var hcx := -1
 	if state == "codex" and codex_tab != 1:
@@ -4101,7 +4247,7 @@ func _update_hover(pos: Vector2) -> void:
 		hr = "shop:" + hbtn.substr(6)
 	elif hbtn.begins_with("held:"):
 		hr = hbtn
-	elif _hud_relic_visible() and not _hud_relic_zoomed() and drag_idx < 0 and move_idx < 0:
+	elif _hud_relic_visible() and not _hud_relic_zoomed() and not dragging:
 		for i in relics.size():
 			if _hud_relic_rect(i).grow(3.0).has_point(pos):
 				hr = "hud:%d" % i
@@ -4111,6 +4257,8 @@ func _update_hover(pos: Vector2) -> void:
 			overlay.queue_redraw()
 	if hp != hover_idx or hc != hover_card or hb != hover_ball or hbtn != hover_btn or hs != hover_shop \
 			or hsl != hover_seal:
+		if hc >= 0 and hc != hover_card:
+			hover_box_x = _hand_at_x(hc)
 		hover_seal = hsl
 		hover_idx = hp
 		hover_card = hc
@@ -4225,6 +4373,7 @@ func _btn(ci: CanvasItem, r: Rect2, fill: Color, label: String, size: int, hover
 func _on_press(pos: Vector2) -> void:
 	if _codex_parts_on():
 		_codex_press(pos)
+	hover_mute = Vector2.INF        # 按下是主動要看，不受「剛放下」壓制
 	# 觸控輕點不會先送 motion：按下時先更新 hover，說明視窗與按鈕狀態才會對
 	_update_hover(pos)
 	if test_mode and tools.press(pos):
@@ -4333,6 +4482,7 @@ func _on_press(pos: Vector2) -> void:
 			fire()
 			return
 		if _hand_panel().has_point(pos):
+			_hand_drop_here(pos.x)
 			_hold_cancel()
 			message = "放回手牌"
 			message_t = 1.4
@@ -4388,7 +4538,10 @@ func _on_press(pos: Vector2) -> void:
 		return
 	_cancel_stale_drag()
 	pend_move_idx = -1
-	var under := _part_at(pos)
+	# 點擊跟懸停同一套判定；手指比較粗，沒點準時再用較寬的範圍找一次
+	var under := _part_hit(pos, true)
+	if under < 0 and ptr_touch:
+		under = _part_at(pos)
 	var under_animal := under >= 0 and not _is_seed(under)
 	if hover_ball >= 0:
 		# 點球種托盤：只顯示說明，不穿透到盤面；底下有夥伴的話記著，拖動夠遠才開始搬
@@ -4411,7 +4564,9 @@ func _on_press(pos: Vector2) -> void:
 		message_t = 2.2
 		queue_redraw()
 		return
-	var hi := _hand_at(pos)
+	var hi := _hand_hit(pos, true)
+	if hi < 0 and ptr_touch:
+		hi = _hand_near(pos)
 	if hi >= 0:
 		if not bool(hand[hi]["placed"]) and not can_afford(hi):
 			# 派遣點不夠：卡片顯示成不可擺，按下去只提示
@@ -4464,6 +4619,7 @@ func _begin_move(pi: int, pos: Vector2) -> void:
 	move_hold = false
 	move_tap_ok = true          # v4.75：按著沒移動就放開 → 進入「抓著」模式
 	board.place_unoccupy(pi)
+	ghost_moved = false
 	_drag_update(pos)
 
 
@@ -4482,6 +4638,10 @@ func _place_held() -> bool:
 	_relocate_coins_under(int(board.parts[idx]["cx"]), int(board.parts[idx]["cy"]),
 		int(board.parts[idx]["cw"]), int(board.parts[idx]["ch"]))
 	_mark_placed(drag_idx, idx)
+	# 手上那隻從現在的位置滑到落點，不要瞬移
+	if _hand_lifted(drag_idx):
+		ghost_part = idx
+		ghost_card = {}
 	# v6.9.5：擺上機台就從手牌台收起來——不能拖回來、不退派遣點（手牌台只放「還沒擺的」）
 	hand.remove_at(drag_idx)
 	if drag_idx < hand_walk.size():
@@ -4566,7 +4726,9 @@ func _on_release(pos: Vector2) -> void:
 		drag_tap_ok = false
 		if drag_valid:
 			_place_held()
-		elif not drag_quiet:
+		elif drag_quiet:
+			_hand_drop_here(pos.x)
+		else:
 			_block_hint_from_drag("放回手牌")
 		drag_idx = -1
 		drag_valid = false
@@ -4696,6 +4858,7 @@ func _drag_update(pos: Vector2) -> void:
 	elif move_idx >= 0 and _hand_owner(move_idx) >= 0 and _hand_panel().has_point(pos) and message_t <= 0.0:
 		message = "放開＝收回手牌，退 %d 派遣點" % int(hand[_hand_owner(move_idx)].get("spent", 0))
 		message_t = 0.8
+	_ghost_pointer(pos)
 	queue_redraw()
 
 
@@ -4758,29 +4921,152 @@ func _block_hint_from_drag(back: String) -> void:
 	message_t = BLOCK_HINT_LEN
 
 
-func _hand_at(pos: Vector2) -> int:
-	# v6.9.3：動物會在檯面上走動，所以先找「本體被點到」的那一隻（可能已走到隔壁格），
-	# 都沒點到才退回原本的格子矩形（保留舊手感：點格子空白處也抓得到）
+const HIT_PAD := 5.0           # 指標離身體邊緣這麼近也算碰到
+const HAND_CORE := 12.0
+const HAND_TOUCH := Vector2(12.0, 40.0)   # 手指點手牌：身體左右各多 12 px、中心上下 40 px
+
+
+# 點到一組多邊形的距離；在裡面是 0
+static func _polys_dist(polys: Array, pos: Vector2) -> float:
+	var best := INF
+	for q in polys:
+		if Geometry2D.is_point_in_polygon(pos, q):
+			return 0.0
+		for i in q.size():
+			best = minf(best, pos.distance_to(Geometry2D.get_closest_point_to_segment(pos, q[i], q[(i + 1) % q.size()])))
+	return best
+
+
+static func _rect_dist(r: Rect2, pos: Vector2) -> float:
+	return pos.distance_to(pos.clamp(r.position, r.end))
+
+
+# 拍翅膀時整個揮動範圍都算身體，說明才不會跟著翅膀一閃一閃
+static func _flap_times(d: Dictionary) -> Array:
+	return [ART.flap_time(-4), 0.0, ART.flap_time(4)] if bool((d.get("look", {}) as Dictionary).get("wings", false)) else [0.0]
+
+
+# 指標離手牌第 i 隻「現在畫出來的身體」多遠（px）。標籤、影子、棲地底線都不算
+func _hand_dist(i: int, pos: Vector2) -> float:
+	var d: Dictionary = DB.def(String(hand[i]["id"]))
+	var k := _hand_beast_k(d)
+	var st: Dictionary = hand_walk[i] if i < hand_walk.size() else {}
+	var flip := float(st.get("face", 1.0))
+	var best := INF
+	# 跳起來時落地的位置也算，停在腳邊的指標才不會隨著小跳忽有忽無
+	for lift in [0.0, float(st.get("lift", 0.0))]:
+		var u: Vector2 = (pos - _hand_stand(i) + Vector2(0, lift)) / Vector2(k * flip, k)
+		if ART.sprite_kind(d) != "":
+			var w := ART.sprite_width(ART.sprite_kind(d), ZART.foot_px(d).x)
+			best = minf(best, _polys_dist(ART.sprite_polys(ART.sprite_kind(d), "idle"), u / w) * w * k)
+		else:
+			for t in _flap_times(d):
+				best = minf(best, _polys_dist(ZART.outline(d, t), u) * k)
+	return best
+
+
+# 手牌台上碰到哪一隻：先找真的壓在身體上的，重疊時是畫在最上面（後畫）的那隻；都沒有才看容差
+# press：按下時連「剛放開、還在滑回來」的也算，滑到一半可以馬上再抓
+func _hand_hit(pos: Vector2, press := false) -> int:
+	if not _hand_panel().grow(12.0).has_point(pos):
+		return -1
+	_sync_hand_walk()   # 剛換手牌、還沒跑到下一幀時，位置要先對上
 	var best := -1
-	var bd := 1e9
+	var bd := HIT_PAD + 0.001
+	for i in range(hand.size() - 1, -1, -1):
+		if _hand_lifted(i) and not press:
+			continue
+		var dist := _hand_dist(i, pos)
+		# 犀牛是三角形、蛇是彎的，中心旁邊是空的：中心附近也算（跟盤面一樣）
+		if pos.distance_to(_hand_stand(i)) <= HAND_CORE:
+			dist = minf(dist, HIT_PAD)
+		if dist < bd:
+			best = i
+			bd = dist
+			if dist <= 0.0:
+				break
+	return best
+
+
+# 手指點手牌的寬鬆範圍：以牠現在站的地方為準（不是牠原本的格子），取最近的一隻
+func _hand_near(pos: Vector2) -> int:
+	_sync_hand_walk()
+	var best := -1
+	var bd := INF
 	for i in hand.size():
-		var d: Dictionary = DB.def(String(hand[i]["id"]))
-		var hw := _hand_half_w(d)
-		var wx := _hand_at_x(i)
-		var body := Rect2(wx - hw - 4.0, HAND_Y + 2.0, hw * 2.0 + 8.0, 52.0)
-		if body.has_point(pos):
-			var dist := absf(pos.x - wx)
-			if dist < bd:
-				bd = dist
-				best = i
-	if best >= 0:
+		var at := _hand_stand(i)
+		var dx := absf(pos.x - at.x)
+		if dx < bd and absf(pos.y - at.y) <= HAND_TOUCH.y \
+				and dx <= _hand_half_w(DB.def(String(hand[i]["id"]))) + HAND_TOUCH.x:
+			best = i
+			bd = dx
+	return best
+
+
+# 指標離盤面第 i 個東西「現在畫出來的樣子」多遠（px），尺寸跟各自的畫法一致
+func _part_dist(p: Dictionary, pos: Vector2) -> float:
+	var d: Dictionary = DB.def(String(p["id"]))
+	var ctr: Vector2 = board.center_of(p)
+	var rot := deg_to_rad(float(int(p.get("rot", 0))))
+	var u := (pos - ctr).rotated(-rot)
+	if ART.sprite_kind(d) != "":
+		var kind := ART.sprite_kind(d)
+		var w := float(_sprite_pose(p, d)["w"])
+		var best := INF
+		for st in (["idle", "open"] if kind == "sparrow" else ["idle"]):
+			best = minf(best, _polys_dist(ART.sprite_polys(kind, st), u / w) * w)
 		return best
-	for i in hand.size():
-		if _hand_rect(i).has_point(pos):
-			return i
-	return -1
+	match String(d["shape"]):
+		"zone":
+			var z: Rect2 = board.rect_of(p)
+			return _rect_dist(z.merge(Rect2(z.position.x, G.LAND_Y - 20.0, z.size.x, G.LAND_H + 20.0)), pos)
+		"field":
+			if String(d["eff"]) in ["catch", "magnet"]:
+				return maxf(0.0, pos.distance_to(ctr) - float(d["r"]))
+			var f := ZART.foot_px(d)
+			return _rect_dist(Rect2(-f * 0.5, f), u)
+		"rotor":
+			return _rect_dist((board.rect_of(p) as Rect2).grow(4.0), pos)
+		"poly":
+			return maxf(0.0, _polys_dist([PG.poly_points(d, ctr, int(p["rot"]))], pos) - 6.0)
+		"arc":
+			var g := PG.arc_points(d, ctr, int(p["rot"]), 12)
+			# 蛇頭的圓盤畫在弧的一端，比弧身寬
+			var a: Vector2 = g["outer"][-1]
+			var b: Vector2 = g["inner"][-1]
+			return maxf(0.0, minf(_polys_dist([g["loop"]], pos) - 6.0,
+				pos.distance_to((a + b) * 0.5) - maxf(9.0, a.distance_to(b) * 0.62) - 2.0))
+	var best2 := INF
+	for t in _flap_times(d):
+		best2 = minf(best2, _polys_dist(_part_outline(p, d, t), u if String(d["shape"]) == "rect" else pos - ctr))
+	return best2
 
 
+# 盤面上碰到哪一隻（懸停與滑鼠點擊用）：身體要真的在指標下（容差 HIT_PAD），邊界框的空角不算。
+# 疊在一起時的順序跟 _part_at 一樣：壓在身體上 → 夥伴先於鐵樁 → 小隻 → 上層 → 後放
+func _part_hit(pos: Vector2, press := false) -> int:
+	var best := -1
+	var best_key := 0
+	for i in range(board.parts.size() - 1, -1, -1):
+		var p: Dictionary = board.parts[i]
+		if not board.alive(p) or int(p["cx"]) < 0 or (_part_lifted(i) and not press and not bool(p.get("seed", false))) \
+				or not (board.raw_rect_of(p) as Rect2).grow(24.0).has_point(pos):
+			continue
+		var dist := _part_dist(p, pos)
+		# 蛇的字牌畫在形狀中心，不在弧身上：中心半格內也算
+		if board.raw_center_of(p).distance_to(pos) <= G.CELL * 0.5:
+			dist = 0.0
+		if dist > HIT_PAD:
+			continue
+		var key := (0 if dist <= 0.0 else 1) * 10000000 + (1 if bool(p.get("seed", false)) else 0) * 1000000 \
+			+ int(p["cw"]) * int(p["ch"]) * 10 + (DB.L_TOP - int(p["layer"]))
+		if best < 0 or key < best_key:
+			best = i
+			best_key = key
+	return best
+
+
+# 寬鬆版：佔格的外框都算。手指點擊沒點準時、測試工具放設施時用
 func _part_at(pos: Vector2) -> int:
 	# v4.51：游標下所有疊著的零件裡挑「最好點」的一隻：
 	#   1. 動物優先於園方鐵樁（鐵樁不佔格、可以壓在下層洞口／穿越帶上，不能擋住底下的夥伴）
@@ -4817,6 +5103,12 @@ func _hand_rect(i: int) -> Rect2:
 
 
 # ── v6.9.3 手牌台的自由走動（純視覺：不建節點、不動物理，只算數字）────────────
+#    快慢的總表在 ZooArt（PACE_*、HOP_*、*_STRIDE），這裡只有手牌台自己的上下限
+const HAND_SPEED_LO := 9.0      # px/s
+const HAND_SPEED_HI := 41.0
+const HAND_HOP_K := 0.45        # 手牌台比較矮，跳的高度打折
+const HAND_DROP_REST := 1.5     # 在手牌台上放下後先停幾秒
+const HAND_LIFT_RATE := 45.0    # 離地高度每秒最多變多少 px
 func _hand_walk_ids() -> String:
 	var s := ""
 	for c in hand:
@@ -4834,20 +5126,34 @@ func _hand_at_x(i: int) -> float:
 	return _hand_rect(maxi(0, i)).get_center().x
 
 
-func _hand_walk_dir(i: int) -> float:
-	if i >= 0 and i < hand_walk.size():
-		return float(hand_walk[i]["dir"])
-	return 0.0
+func _hand_home(i: int) -> float:
+	if i >= 0 and i < hand_walk.size() and bool(hand_walk[i].get("moved", false)):
+		return float(hand_walk[i]["home"])
+	return _hand_rect(i).get_center().x
+
+
+# 在手牌台上放開：就站在放開的地方，停一下再以那裡為中心繼續晃。只動畫面位置，手牌順序不變
+func _hand_drop_here(x: float) -> void:
+	if not _hand_lifted(drag_idx) or drag_idx >= hand_walk.size():
+		return
+	var pad := 10.0 + _hand_half_w(DB.def(String(hand[drag_idx]["id"])))
+	var st: Dictionary = hand_walk[drag_idx]
+	st["x"] = clampf(x, _hand_panel().position.x + pad, _hand_panel().end.x - pad)
+	st["tx"] = st["x"]
+	st["home"] = st["x"]
+	st["moved"] = true
+	st["wait"] = HAND_DROP_REST
+	st["face"] = 1.0
 
 
 # 走得再遠也不離自己那格太遠（±150px）：排隊不會亂掉、也不會互相穿過
 func _hand_roam_lo(i: int, d: Dictionary) -> float:
-	var home := _hand_rect(i).get_center().x
+	var home := _hand_home(i)
 	return maxf(_hand_panel().position.x + 10.0 + _hand_half_w(d), home - 150.0)
 
 
 func _hand_roam_hi(i: int, d: Dictionary) -> float:
-	var home := _hand_rect(i).get_center().x
+	var home := _hand_home(i)
 	return minf(_hand_panel().end.x - 10.0 - _hand_half_w(d), home + 150.0)
 
 
@@ -4855,7 +5161,7 @@ func _hand_roam_reset() -> void:
 	hand_walk.clear()
 	for i in hand.size():
 		var c := _hand_rect(i).get_center().x
-		hand_walk.append({"x": c, "tx": c, "wait": 0.35 * float(i), "dir": 0.0})
+		hand_walk.append({"x": c, "tx": c, "wait": 0.35 * float(i), "dir": 0.0, "face": 1.0, "dist": 0.0, "lift": 0.0})
 
 
 # 挑下一個落腳點：整條手牌台都行，但不要走到別的動物身上（留 10px）
@@ -4864,7 +5170,7 @@ func _hand_pick_target(i: int, d: Dictionary, lo: float, hi: float) -> float:
 	if hi - lo < 4.0:
 		return clampf(x, lo, hi)
 	for k in 10:
-		var cand := randf_range(lo, hi)
+		var cand := walk_rng.randf_range(lo, hi)
 		if absf(cand - x) < 70.0:
 			continue
 		var ok := true
@@ -4880,38 +5186,55 @@ func _hand_pick_target(i: int, d: Dictionary, lo: float, hi: float) -> float:
 	return x
 
 
-func _tick_hand_walk(delta: float) -> void:
+# 走動位置要跟手牌一一對應：換手牌的當下就重排，不等下一幀，不然這中間點到的會是隔壁那隻
+func _sync_hand_walk() -> void:
 	var key := _hand_walk_ids()
 	if key != hand_walk_key or hand_walk.size() != hand.size():
 		hand_walk_key = key
 		_hand_roam_reset()
+
+
+func _tick_hand_walk(raw_delta: float) -> void:
+	_sync_hand_walk()
+	var delta := ZART.ui_delta(raw_delta)
+	var now := Time.get_ticks_msec() / 1000.0
 	for i in hand.size():
 		if i >= hand_walk.size():
 			break
-		if drag_idx == i or bool(hand[i]["placed"]):
-			continue                  # 抓在手上／已擺上機台的那隻站好不動
 		var st: Dictionary = hand_walk[i]
+		if drag_idx == i or _hand_lifted(i) or bool(hand[i]["placed"]):
+			st["dir"] = 0.0           # 抓在手上／還在回來的路上／已擺上機台的那隻站好不動
+			st["lift"] = move_toward(float(st["lift"]), 0.0, HAND_LIFT_RATE * delta)
+			continue
 		var id := String(hand[i]["id"])
 		var d: Dictionary = DB.def(id)
 		var lo := _hand_roam_lo(i, d)
 		var hi := _hand_roam_hi(i, d)
+		var tp: Dictionary = ZART.tempo_of(id, d)
+		# 離地高度：走路照走過的距離、站著照小跳節奏；兩邊切換時限速接過去，不會跳格
+		var jumpy := float(tp["hop_amp"]) > 0.0
+		var up := float(_alive_pose(id, now)["hop"]) * HAND_HOP_K
+		if absf(float(st["dir"])) > 0.01:
+			up = ZART.step_curve(float(st["dist"]), jumpy) * (float(tp["hop_amp"]) * HAND_HOP_K if jumpy else ZART.WALK_BOB)
+		st["lift"] = move_toward(float(st["lift"]), up, HAND_LIFT_RATE * delta)
 		st["tx"] = clampf(float(st["tx"]), lo, hi)
 		if float(st["wait"]) > 0.0:
 			st["wait"] = maxf(0.0, float(st["wait"]) - delta)
 			st["dir"] = 0.0
 			continue
-		var tp: Dictionary = ZART.tempo_of(id, d)
-		var spd := clampf(float(tp["speed"]) * 1.15, 18.0, 82.0)
+		var spd := clampf(float(tp["speed"]) * 1.15, HAND_SPEED_LO, HAND_SPEED_HI)
 		var x := float(st["x"])
 		var dx := float(st["tx"]) - x
 		if absf(dx) <= spd * delta:
 			st["x"] = float(st["tx"])
 			st["dir"] = 0.0
 			st["tx"] = _hand_pick_target(i, d, lo, hi)
-			st["wait"] = randf_range(float(tp["rest_lo"]), float(tp["rest_hi"])) * 0.55
+			st["wait"] = walk_rng.randf_range(float(tp["rest_lo"]), float(tp["rest_hi"]))
 		else:
 			st["x"] = x + signf(dx) * spd * delta
+			st["dist"] = float(st["dist"]) + spd * delta
 			st["dir"] = signf(dx)
+			st["face"] = signf(dx)
 
 
 func _school_rect(i: int) -> Rect2:
@@ -5038,7 +5361,7 @@ func _draw() -> void:
 		# v7.1：結算演出（暗場＋只亮當前那一拍＋比分跑道），畫在 HUD 之前，
 		# 這樣頂部記分板與底下的集球槽都保持亮著，只有盤面被壓暗
 		if state == "tally":
-			_draw_tally(font)
+			_draw_tally()
 		# 發射中：鏡頭放大追球，UI（含球種托盤）先收起來，讓彈跳看得清楚；
 		# 鏡頭縮回原本尺寸（<1.05 倍）後 UI 才回來，結算畫面不會被放大裁掉
 		if state != "flying" and cam_zoom < 1.05:
@@ -5051,88 +5374,170 @@ func _draw() -> void:
 
 
 # =====================================================================
-# v7.1 結算演出：壓暗盤面 → 只亮當前那一拍動物 → 比分跑道滾動 → 爆開
+# 結算演出的暗場。畫在 HUD 之前：頂部記分板與集球槽保持亮著，只有盤面被壓暗
 # =====================================================================
-func _draw_tally(font: Font) -> void:
+func _draw_tally() -> void:
 	if tally_dim <= 0.002 or tally_intro <= 0.002:
 		return
-	var t := Time.get_ticks_msec() / 1000.0
-	# v7.4：壓暗程度跟著進場進度走（0.5s 漸暗、退場 0.25s 漸亮），不再硬切
+	# 壓暗程度跟著進場進度走，不硬切
 	var dim := clampf(tally_dim, 0.0, 1.0) * clampf(tally_intro, 0.0, 1.0)
-	# 1) 遮罩：只壓暗盤面（HUD 畫在這之後、集球槽是子節點，兩者都保持亮）
+	if String(tally_step.get("k", "")) == "breath":
+		dim *= 1.0 + 0.25 * clampf(tally_age / 0.25, 0.0, 1.0)     # 蓋總分前屏息：盤面再暗一點
 	var fr := Rect2(G.FX0 - 16.0, G.FY0 - 30.0, (G.FX1 - G.FX0) + 32.0, G.LAND_Y - G.FY0 + 52.0)
 	draw_rect(fr, Color(0.015, 0.010, 0.045, 0.60 * dim), true)
-	# 2) 當前這一拍的動物亮在遮罩上層（光暈＋Squash & Stretch）
-	if tally_idx >= 0 and tally_idx < board.parts.size():
-		var p: Dictionary = board.parts[tally_idx]
-		if board.alive(p):
-			var c: Vector2 = board.center_of(p)
-			var pulse := 0.5 + 0.5 * sin(t * 9.0)
-			draw_circle(c, 64.0 + 6.0 * pulse, Color(1.0, 0.92, 0.52, 0.13 * dim))
-			draw_circle(c, 44.0 + 4.0 * pulse, Color(1.0, 0.90, 0.45, 0.17 * dim))
-			var pop := _tally_pop(tally_idx)
-			var ts := Vector2(1.0 + 0.34 * pop, 1.0 - 0.26 * pop)
-			draw_set_transform(Vector2((1.0 - ts.x) * c.x, (1.0 - ts.y) * c.y - 12.0 * pop), 0.0, ts)
-			_draw_one_part(p, font, t, tally_idx)
-			draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	# 3) 一道光從那隻動物飛進跑道
-	if tally_beam_t > 0.0:
-		var k := clampf(tally_beam_t / 0.22, 0.0, 1.0)
-		var to := _tally_panel_rect().get_center()
-		draw_line(tally_beam_from, to, Color(1.0, 0.94, 0.62, 0.80 * k), 9.0 * k)
-		draw_circle(to, 8.0 + 20.0 * (1.0 - k), Color(1.0, 0.95, 0.72, 0.35 * k))
 
 
-# v7.4：比分跑道畫在「球與特效之上」的獨立圖層（TallyLayer），
-#   這樣重進站的小豬拖尾飛過去也不會蓋住數字；暗場遮罩仍在 _draw（會壓暗盤面與球）
+# 結算面板畫在「球與特效之上」的獨立圖層（TallyLayer），重進站的小豬與拖尾蓋不到數字
 func _draw_tally_panel(ci: CanvasItem, font: Font) -> void:
-	if tally_dim <= 0.002 or tally_intro <= 0.002:
+	if tally_shot.is_empty() or tally_step.is_empty() or not (state == "tally" and tally_on):
 		return
-	# 4) 比分跑道（進場時從底部「這投分數」框的位置滑上來，並微放大 1.0→1.15→1.0）
-	var vpr := _tally_panel_rect()
-	var intro_k := clampf(tally_intro, 0.0, 1.0)
-	var psc := 1.0 + 0.15 * sin(PI * intro_k)
-	ci.draw_set_transform(vpr.get_center(), 0.0, Vector2(psc, psc))
-	var pr := Rect2(-vpr.size * 0.5, vpr.size)
-	var cx := pr.get_center().x
-	var pop2 := clampf(tally_panel_pop, 0.0, 1.0)
-	COMIC.rrect(ci, Rect2(pr.position + Vector2(0, 9), pr.size), 20.0, Color(0.02, 0.01, 0.04, 0.6))
-	# v7.5：白底墨框——跟底部「這投分數」同一張卡，彈上來時不會突然變成另一塊深色板
-	COMIC.rrect(ci, pr, 20.0, C_WHITE)
-	COMIC.rrect_outline(ci, pr, 20.0, C_INK, 5.0)
-	COMIC.rrect_outline(ci, pr.grow(-5.0), 16.0, Color(0.98, 0.72, 0.15, 0.35 + 0.35 * pop2), 2.5)
-	if tally_final_t > 0.0:
-		var fk := clampf(tally_final_t / 0.65, 0.0, 1.0)
-		COMIC.rrect_outline(ci, pr.grow(6.0 + 26.0 * (1.0 - fk)), 22.0,
-			Color(1.0, 0.86, 0.36, 0.55 * fk), 5.0 * fk + 1.0)
-	COMIC.ctext(ci, font, cx, pr.position.y + 24.0, "本 投 小 計", 12, C_SLATE, 0.0)
-	if tally_beat <= 0:
-		# 進場過場途中：只有框先到位，數字等第 1 拍才放出來
-		COMIC.ctext(ci, font, cx, pr.position.y + pr.size.y * 0.5 + 4.0, "結算中…", 18,
-			Color(0.24, 0.21, 0.34), 0.0)
-	else:
-		COMIC.ctext(ci, font, pr.end.x - 62.0, pr.position.y + 24.0,
-			"第 %d/%d 下" % [mini(tally_beat, maxi(1, tally_beats)), maxi(1, tally_beats)],
-			10, Color(0.46, 0.42, 0.58), 0.0)
-		var shown := int(round(tally_roll))
-		var big := int(44.0 + 14.0 * pop2 + (8.0 if tally_final_t > 0.0 else 0.0))
-		COMIC.ctext(ci, font, cx, pr.position.y + 86.0, str(shown), big, C_INK, 0.0)
-		if tally_tag != "":
-			# 白底上要暗色字才讀得出來：加分紅、倍率深藍、落地焦糖
-			var tc := COMIC.RED
-			var tsz := 22
-			if tally_tag.begins_with("×"):
-				tc = Color("#123a8a")
-				tsz = 26
-			elif tally_tag.begins_with("落地"):
-				tc = Color("#8a4a00")
-				tsz = 18
-			COMIC.ctext(ci, font, cx + 104.0, pr.position.y + 96.0, tally_tag, tsz, tc, 2.0)
-		if absf(tally_mul - 1.0) > 0.001:
-			COMIC.ctext(ci, font, cx - 122.0, pr.position.y + 96.0, "洞口 ×%.1f" % tally_mul, 12,
-				C_SLATE, 0.0)
-		COMIC.ctext(ci, font, cx, pr.position.y + 122.0, "點畫面快轉", 10, Color(0.55, 0.52, 0.66), 0.0)
+	var k := clampf(tally_intro, 0.0, 1.0)
+	var done := _tally_done()
+	var step := String(tally_step["k"])
+	var pr := _tally_panel_rect()
+	var c := pr.get_center()
+	if tally_step.has("i"):
+		_draw_tally_focus(ci)
+	if done and tally_tier > 0:
+		# 總分撞出來的漫畫爆炸框，畫在面板後面
+		var bk := (0.55 + 0.45 * clampf(tally_age / 0.12, 0.0, 1.0)) * k
+		ci.draw_set_transform(c, 0.0, Vector2(1.0, 0.82) * maxf(bk, 0.01))
+		COMIC.poly(ci, COMIC.burst(Vector2.ZERO, 390.0 if tally_tier == 2 else 330.0, 14, 0.72),
+			COMIC.YEL if tally_tier == 2 else Color("#ffe066"), 6.0)
+		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	var rad := lerpf(11.0, 20.0, k)
+	if k > 0.02:
+		COMIC.rrect(ci, Rect2(pr.position + Vector2(0, 9.0 * k), pr.size), rad, Color(0.02, 0.01, 0.04, 0.6))
+	COMIC.rrect(ci, pr, rad, C_WHITE if done and k < 0.98 else (COMIC.YEL if _tally_enough() else Color("#fff0c2")))
+	COMIC.rrect_outline(ci, pr, rad, C_INK, lerpf(3.0, 5.0, k))
+	# 標題與數字：從算式條那一格的字級、位置一路放大到中央，看得出是同一張卡
+	var box := done   # 退場時縮進右下角的小分數盒
+	COMIC.ctext(ci, font, c.x, pr.position.y + lerpf(18.0 if box else 17.0, 36.0, k), "這投分數" if done else "碰撞總分",
+		int(lerpf(10.0 if box else 13.0, 22.0, k)), C_SLATE if done else C_INK, 0.0)
+	var s := tally_text()
+	var fs := _fit_fs(font, s, pr.size.x - 14.0 - 26.0 * k, int(lerpf(20.0 if box else 36.0, 96.0 if done else 76.0, k)), 14)
+	var sc := 1.0
+	var ink := C_INK
+	if done:
+		sc = 1.0 + float([0.25, 0.45, 0.7][tally_tier]) * pow(clampf(1.0 - tally_age / 0.18, 0.0, 1.0), 2.0)
+		if tally_break:
+			ink = COMIC.RED
+	elif step == "breath":
+		sc = 1.0 - 0.10 * smoothstep(0.0, 1.0, tally_age / float(tally_step["sec"]))   # 往內縮，蓄力
+	elif not tally_tag.is_empty():
+		# 加分往外彈（倍率彈得大）；扣分往內縮、字變灰
+		var kick := clampf(1.0 - tally_tag_t / 0.18, 0.0, 1.0)
+		sc = 1.0 + (-0.22 if bool(tally_tag["cut"]) else (0.38 if step == "mul" else 0.18)) * kick
+		if bool(tally_tag["cut"]):
+			ink = C_SLATE
+	var mid := pr.position.y + lerpf(28.0 if box else 38.5, 92.0, k)
+	ci.draw_set_transform(Vector2(c.x, mid), 0.0, Vector2(sc, sc))
+	COMIC.ctext(ci, font, 0.0, float(fs) * 0.36, s, fs, ink, 0.0)
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	if k < 0.98:
+		return
+	if step == "none":
+		COMIC.ctext(ci, font, c.x, pr.position.y + 162.0, "沒有額外加減分", 18, C_SLATE, 0.0)
+	else:
+		_draw_tally_chips(ci, font, c.x, pr.position.y + 142.0)
+	COMIC.ctext(ci, font, c.x, pr.end.y - 13.0, "點畫面收場" if done else "點畫面快轉", 12, C_SLATE, 0.0)
+	var n: int = (tally_shot["balls"] as Array).size()
+	if n > 1 and tally_step.has("i"):
+		var nr := Rect2(pr.position.x + 14.0, pr.position.y + 14.0, 100.0, 30.0)
+		COMIC.rrect(ci, nr, 10.0, C_INK)
+		COMIC.ctext(ci, font, nr.get_center().x, nr.position.y + 21.0, "第 %d/%d 隻" % [int(tally_step["i"]) + 1, n], 15, COMIC.CREAM, 0.0)
+	_draw_tally_tag(ci, font, Vector2(pr.end.x - 36.0, pr.position.y + 2.0))
+	# 突破線：總分站穩後再補一個章
+	if done and tally_break and tally_age > 0.22:
+		var bk := clampf((tally_age - 0.22) / 0.12, 0.0, 1.0)
+		var bs := lerpf(2.2, 1.0, bk * bk)
+		ci.draw_set_transform(Vector2(pr.end.x - 60.0, pr.position.y - 8.0), 0.10, Vector2(bs, bs))
+		var r := Rect2(-92.0, -34.0, 184.0, 68.0)
+		COMIC.rrect(ci, Rect2(r.position + Vector2(0, 6), r.size), 14.0, Color(0.03, 0.02, 0.06, 0.6))
+		COMIC.rrect(ci, r, 14.0, C_MAGENTA)
+		COMIC.rrect_outline(ci, r, 14.0, C_INK, 5.0)
+		COMIC.ctext(ci, font, 0.0, 15.0, "突破！", 42, COMIC.CREAM, 0.0)
+		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+# 演出中的總分有沒有過突破線（面板底色沿用算式條那一格的規則）
+func _tally_enough() -> bool:
+	return level_score + (float(tally_shot["shot"]) if _tally_done() else tally_roll) >= target
+
+
+# 正在算的小豬：格子框起來、上面放大畫那隻小豬。扣分時用灰底，不用黃色
+func _draw_tally_focus(ci: CanvasItem) -> void:
+	var at := _tally_pig_pos(tally_step)
+	var cut_ := not tally_tag.is_empty() and bool(tally_tag["cut"])
+	var col: Color = C_SILVER if cut_ else COMIC.YEL
+	var r := _tally_slot_rect(tally_step)
+	COMIC.rrect_outline(ci, r, 6.0, C_INK, 11.0)
+	COMIC.rrect_outline(ci, r, 6.0, col, 5.0)
+	if tally_beam_t > 0.0:
+		ci.draw_line(tally_beam_from, _tally_panel_rect().get_center(), COMIC.YEL, 10.0 * tally_beam_t / 0.18)
+	var hop := 0.0
+	var pop := 1.0
+	if String(tally_step["k"]) == "look":
+		pop = lerpf(0.6, 1.0, clampf(tally_age / 0.10, 0.0, 1.0))
+	elif not cut_:
+		hop = 10.0 * sin(PI * clampf(tally_age / 0.22, 0.0, 1.0))
+	COMIC.tail(ci, at + Vector2(0, 26), 16.0, Vector2(0, 1), col)
+	COMIC.disc(ci, at, 32.0 * pop, col, 4.0)
+	var q: Dictionary = tally_shot["balls"][int(tally_step["i"])]
+	PIG.draw_pig(ci, at - Vector2(0, hop), 22.0 * pop, String(q["btype"]), 0.0, false)
+
+
+# 面板右上角的章：洞口「+N」或「×2 ＋ 實際加多少」。倍率從大砸下來；扣分是灰牌、往內縮、不歪
+func _draw_tally_tag(ci: CanvasItem, font: Font, at: Vector2) -> void:
+	if tally_tag.is_empty():
+		return
+	var minus := bool(tally_tag["cut"])
+	var n := String(tally_tag["n"])
+	var mul := n != ""
+	var k := clampf(tally_tag_t / 0.11, 0.0, 1.0)
+	var sc := lerpf(1.12 if minus else (2.6 if mul else 1.6), 0.92 if minus else 1.0, k * k)
+	var fill: Color = Color("#6f6a8c") if minus else tally_tag["col"]
+	var ink: Color = C_INK if fill.get_luminance() > 0.45 else COMIC.CREAM
+	var r := Rect2(-80.0, -58.0 if mul else -42.0, 160.0, 116.0 if mul else 84.0)
+	ci.draw_set_transform(at, 0.0 if minus else 0.07, Vector2(sc, sc))
+	COMIC.rrect(ci, Rect2(r.position + Vector2(0, 6), r.size), 14.0, Color(0.03, 0.02, 0.06, 0.6))
+	COMIC.rrect(ci, r, 14.0, fill)
+	COMIC.rrect_outline(ci, r, 14.0, C_INK, 5.0)
+	COMIC.ctext(ci, font, 0.0, r.position.y + 25.0, String(tally_tag["label"]), 17, ink, 0.0)
+	var val := String(tally_tag["val"])
+	COMIC.ctext(ci, font, 0.0, r.position.y + 65.0, val, _fit_fs(font, val, 140.0, 42, 16), ink, 0.0)
+	if mul:
+		var nr := Rect2(-70.0, r.end.y - 42.0, 140.0, 32.0)
+		COMIC.rrect(ci, nr, 9.0, C_WHITE)
+		COMIC.rrect_outline(ci, nr, 9.0, C_INK, 3.0)
+		COMIC.ctext(ci, font, 0.0, nr.position.y + 24.0, n, _fit_fs(font, n, 128.0, 25, 12),
+			C_SLATE if minus else COMIC.RED, 0.0)
+	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+# 面板底下一排小標：碰撞 N 之後一路加減了什麼。放不下時從最舊的加減項開始收掉
+func _draw_tally_chips(ci: CanvasItem, font: Font, cx: float, y: float) -> void:
+	var show: Array = tally_chips.duplicate()
+	var wid := func(c: Dictionary) -> float:
+		return font.get_string_size(String(c["s"]), HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x + 16.0
+	var w := 0.0
+	while true:
+		w = -6.0
+		for c in show:
+			w += float(wid.call(c)) + 6.0
+		if w <= 448.0 or show.size() <= 2:
+			break
+		if String(show[1]["s"]) == "…":
+			show.remove_at(2)
+		else:
+			show[1] = {"s": "…", "cut": false}
+	var x := cx - w * 0.5
+	for c in show:
+		var r := Rect2(x, y, float(wid.call(c)), 28.0)
+		COMIC.rrect(ci, r, 9.0, Color("#6f6a8c") if bool(c["cut"]) else C_WHITE)
+		COMIC.rrect_outline(ci, r, 9.0, C_INK, 2.5)
+		COMIC.ctext(ci, font, r.get_center().x, y + 20.0, String(c["s"]), 15, COMIC.CREAM if bool(c["cut"]) else C_INK, 0.0)
+		x += r.size.x + 6.0
 
 
 func _draw_cabinet(font: Font) -> void:
@@ -5523,21 +5928,80 @@ func _draw_parts(font: Font) -> void:
 	# 圖層語意：先鋪下層（經過效果帶）→ 上層（輔助場）→ 最後才是中層實體零件，
 	# 碰撞件永遠壓在效果帶上面，球看起來就是「穿過效果帶、撞在中層零件」
 	for layer in [DB.L_BOTTOM, DB.L_TOP, DB.L_MID]:
+		# 同一層先鋪完全部影子再畫本體：貼在一起的動物，影子不會落在隔壁身上
+		for i in board.parts.size():
+			var q: Dictionary = board.parts[i]
+			if board.alive(q) and int(q["layer"]) == layer and not _part_lifted(i):
+				_draw_part_shadow(q, t)
 		for i in board.parts.size():
 			var p: Dictionary = board.parts[i]
-			if not board.alive(p) or int(p["layer"]) != layer:
+			if not board.alive(p) or int(p["layer"]) != layer or _part_lifted(i):
 				continue
-			# v7.0 序列回放：輪到這隻動物時，整顆零件（含黑框與貼圖）做一次 Squash & Stretch
-			var pop := _tally_pop(i)
-			var posed := pop > 0.001
-			if posed:
-				var c0: Vector2 = board.center_of(p)
-				var ts := Vector2(1.0 + 0.30 * pop, 1.0 - 0.24 * pop)
-				draw_set_transform(Vector2((1.0 - ts.x) * c0.x, (1.0 - ts.y) * c0.y - 10.0 * pop),
-					0.0, ts)
 			_draw_one_part(p, font, t, i)
-			if posed:
-				draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+# 實體動物與鐵樁的影子：輪廓跟本體一致（含刺、耳朵、手繪圖），位移固定往右下，不跟著旋轉。
+# 園方設施、穿過帶、洞口是另一套畫法，影子還是跟著自己的本體畫
+var _part_outlines: Dictionary = {}
+
+
+func _draw_part_shadow(p: Dictionary, t: float) -> void:
+	var d: Dictionary = DB.def(String(p["id"]))
+	var shape := String(d["shape"])
+	if bool(d.get("hazard", false)) or shape == "field" or shape == "zone":
+		return
+	var ctr: Vector2 = board.center_of(p)
+	var ink := Color(0.06, 0.05, 0.08, 0.42)
+	var rot := deg_to_rad(float(int(p.get("rot", 0))))
+	if ART.sprite_kind(d) != "":
+		var sp := _sprite_pose(p, d)
+		draw_set_transform(ctr + Vector2(5, 6), rot, Vector2.ONE)
+		ART.sprite(self, ART.sprite_kind(d), sp["state"], sp["w"], ink.a, sp["squash"], ink)
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		return
+	var off := Vector2(7, 7)
+	match shape:
+		"poly":
+			draw_set_transform(off)
+			draw_colored_polygon(COMIC.inflated(PG.poly_points(d, ctr, int(p["rot"])), 4.0), ink)
+		"arc":
+			draw_set_transform(off)
+			draw_colored_polygon(COMIC.inflated(PG.arc_points(d, ctr, int(p["rot"]), 12)["loop"], 4.0), ink)
+		"rotor":
+			var r: Rect2 = board.rect_of(p)
+			draw_rect(Rect2(r.position + off, r.size).grow(4.0), ink, true)
+		_:
+			# 桿子整根跟著角度轉；圓身與徽章不轉（跟本體的畫法一樣）
+			draw_set_transform(ctr + (off if shape == "rect" else Vector2(6, 6)), rot if shape == "rect" else 0.0)
+			for q in _part_outline(p, d, t):
+				draw_colored_polygon(q, ink)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+# 桿子、圓身、徽章、鐵樁的外輪廓（中心在原點、未旋轉），尺寸同 _draw_bar／_draw_peg／_draw_badge
+func _part_outline(p: Dictionary, d: Dictionary, t: float) -> Array:
+	var look: Dictionary = d.get("look", {}) if not bool(p.get("seed", false)) else {}
+	var bar := String(d["shape"]) == "rect"
+	var step := 0 if bar else ART.flap_step(look, t)
+	var len_mul := float(p.get("len_mul", 1.0))
+	var key := "%s:%d:%.2f" % [String(p["id"]), step, len_mul]
+	if _part_outlines.has(key):
+		return _part_outlines[key]
+	var out: Array = []
+	if bar:
+		var radius: float = PG.bar_radius(d)
+		var half := PG.bar_half(d) * len_mul
+		var h := radius + 4.0
+		out = ART.outline(PackedVector2Array([Vector2(-half, -h), Vector2(half, -h), Vector2(half, h), Vector2(-half, h)]),
+			look, Vector2(half, 0), radius * 0.95)
+		for q in [ART.disc_loop(Vector2(-half, 0), radius * 0.92 + 3.0), ART.disc_loop(Vector2(half, 0), radius * 0.95 + 3.0)]:
+			out = ART._merge_in(out, q)
+	else:
+		var rad := float(d["r"])
+		var edge := 3.0 if bool(p.get("seed", false)) else (5.0 if String(d["shape"]) == "badge" else 4.0)
+		out = ART.outline(ART.disc_loop(Vector2.ZERO, rad + edge), look, Vector2.ZERO, rad, ART.flap_time(step))
+	_part_outlines[key] = out
+	return out
 
 
 # 單一零件怎麼畫（從 _draw_parts 拆出來，外層才能包縮放變形做回放彈跳）
@@ -5579,12 +6043,18 @@ func _draw_one_part(p: Dictionary, font: Font, t: float, i: int) -> void:
 		_part_stack_chip(p, font)
 
 
-# 貼圖型動物：影子＋手繪圖，圖跟著零件旋轉
+# 貼圖型動物：手繪圖跟著零件旋轉（影子見 _draw_part_shadow，兩邊用同一個 _sprite_pose）
 #   大象：噴射後 0.42 秒內換成「鼻子噴出去」那張
 #   麻雀（v4.86）：平常收翅，定時張翅（open）；被球打到 0.24 秒內換成「被打到」那張，並做擠壓變形
 func _draw_sprite_part(p: Dictionary, d: Dictionary) -> void:
+	var sp := _sprite_pose(p, d)
+	draw_set_transform(board.center_of(p), deg_to_rad(float(int(p.get("rot", 0)))), Vector2.ONE)
+	ART.sprite(self, ART.sprite_kind(d), sp["state"], sp["w"], 1.0, sp["squash"])
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+func _sprite_pose(p: Dictionary, d: Dictionary) -> Dictionary:
 	var kind := ART.sprite_kind(d)
-	var ctr: Vector2 = board.center_of(p)
 	# 圖的大小跟著「沒旋轉時的佔格」走，斜擺時邊界框會變大，不能拿它當寬度
 	var w := ART.sprite_width(kind, float(board.foot(String(p["id"]), 0).x) * G.CELL)
 	var now := Time.get_ticks_msec()
@@ -5601,10 +6071,7 @@ func _draw_sprite_part(p: Dictionary, d: Dictionary) -> void:
 			state = "open"
 	elif fired < 420.0:
 		state = "fire"
-	draw_circle(ctr + Vector2(w * 0.05, w * 0.06), w * 0.26, Color(0.05, 0.04, 0.08, 0.20))
-	draw_set_transform(ctr, deg_to_rad(float(int(p.get("rot", 0)))), Vector2.ONE)
-	ART.sprite(self, kind, state, w, 1.0, squash)
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	return {"state": state, "w": w, "squash": squash}
 
 
 # 麻雀張翅節奏：每隻錯開相位，拍翅 0.28 秒、收翅 0.87 秒
@@ -5671,28 +6138,19 @@ func _part_flash(p: Dictionary, k: float = 1.0) -> void:
 	draw_polyline(st, Color(1, 0.98, 0.86, 0.92 * f * k), 2.0)
 
 
-# 通用零件外框：先鋪位移黑影再上黑色剪影，之後零件本体畫上去就自然留下粗黑邊
+# 通用零件外框：黑色剪影（位移黑影見 _draw_part_shadow），之後零件本体畫上去就自然留下粗黑邊
 func _part_frame(p: Dictionary, d: Dictionary, shape: String) -> void:
 	var ctr: Vector2 = board.center_of(p)
-	var ink := Color(0.06, 0.05, 0.08, 0.42)
-	var off := Vector2(7, 7)
 	match shape:
 		"poly":
 			var pts := PG.poly_points(d, ctr, int(p["rot"]))
-			draw_set_transform(off)
-			draw_colored_polygon(COMIC.inflated(pts, 4.0), ink)
-			draw_set_transform(Vector2.ZERO)
 			draw_colored_polygon(COMIC.inflated(pts, 4.0), COMIC.INK)
 		"arc":
 			var g := PG.arc_points(d, ctr, int(p["rot"]), 12)
 			var loop: PackedVector2Array = g["loop"]
-			draw_set_transform(off)
-			draw_colored_polygon(COMIC.inflated(loop, 4.0), ink)
-			draw_set_transform(Vector2.ZERO)
 			draw_colored_polygon(COMIC.inflated(loop, 4.0), COMIC.INK)
 		"rotor":
 			var r: Rect2 = board.rect_of(p)
-			draw_rect(Rect2(r.position + off, r.size).grow(4.0), ink, true)
 			draw_rect(r.grow(4.0), COMIC.INK, true)
 		_:
 			pass
@@ -5734,7 +6192,6 @@ func _draw_peg(p: Dictionary, d: Dictionary, font: Font) -> void:
 		var hp := int(p.get("hp", 4))
 		var hmax := maxi(1, int(p.get("hp_max", 4)))
 		var flash := 1.0 - clampf(float(Time.get_ticks_msec() - int(p.get("hit_t", 0))) / 220.0, 0.0, 1.0)
-		draw_circle(ctr + Vector2(5, 5), rad + 3.0, Color(0.06, 0.05, 0.08, 0.38))
 		COMIC.disc(self, ctr, rad, Color("#a9b8cd"), 3.0)
 		draw_circle(ctr, rad * 0.62, Color("#8c9cb4"))
 		draw_circle(ctr + Vector2(-rad * 0.30, -rad * 0.32), rad * 0.22, COMIC.CREAM)
@@ -5760,7 +6217,6 @@ func _draw_peg(p: Dictionary, d: Dictionary, font: Font) -> void:
 	# 玩家動物：鮮明色塊＋粗黑邊＋奶油高光，再疊上 look 的動物特徵（刺、殼、眼睛…）
 	var look: Dictionary = d.get("look", {})
 	var t := Time.get_ticks_msec() / 1000.0
-	draw_circle(ctr + Vector2(6, 6), rad + 4.0, Color(0.06, 0.05, 0.08, 0.42))
 	ART.back(self, look, ctr, rad, c, t)
 	COMIC.disc(self, ctr, rad, c, 4.0)
 	draw_circle(ctr + Vector2(-rad * 0.42, -rad * 0.46), rad * 0.18, COMIC.CREAM)
@@ -5783,8 +6239,7 @@ func _draw_bar(p: Dictionary, d: Dictionary, font: Font) -> void:
 	var a := Vector2(-half, 0)
 	var b := Vector2(half, 0)
 	var lens := Vector2(0, radius * 0.36)
-	# 位移陰影＋粗黑膠囊
-	draw_line(a + Vector2(7, 7), b + Vector2(7, 7), Color(0.06, 0.05, 0.08, 0.42), radius * 2.0 + 8.0)
+	# 粗黑膠囊
 	draw_line(a, b, COMIC.INK, radius * 2.0 + 8.0)
 	draw_line(a, b, c, radius * 2.0)
 	# 硬邊高光：一條奶油色塊，不做漸層
@@ -5839,7 +6294,6 @@ func _draw_badge(p: Dictionary, d: Dictionary, font: Font) -> void:
 	var label := _badge_label(d)
 	var look: Dictionary = d.get("look", {})
 	# 平塗徽章：動物後方特徵（翅膀、鬃毛、耳朵…）→ 實色圓盤＋墨紫黑粗邊 → 臉
-	draw_circle(ctr + Vector2(6, 6), rad + 4.0, Color(0.06, 0.05, 0.08, 0.45))
 	ART.back(self, look, ctr, rad, c, t)
 	COMIC.disc(self, ctr, rad, c, 5.0)
 	draw_arc(ctr, rad * 0.78, 0.0, TAU, 28, Color(1, 1, 1, 0.30), 3.0)
@@ -6148,27 +6602,57 @@ func _draw_slide_part(p: Dictionary, d: Dictionary, t: float) -> void:
 	ART.front(self, d.get("look", {}), pc, pr, d["color"])
 
 
+# 前緣橫木板（catch_bin.LIP_TOP）蓋住下半截，進槽的球又停在木板正上方，
+# 所以牌子往上加高一截，數字寫在球的上面：木板與球都擋不到
+const SLOT_TOP := G.LAND_Y - 10.0
+const SLOT_NUM_Y := G.LAND_Y + 3.0       # 倍率與終點站點數的字底
+
+
+# 一格槽牌沒被終點站動物蓋住的左右範圍（x＝左、y＝右）
+func _slot_open_span(r: Rect2) -> Vector2:
+	var sp := Vector2(r.position.x, r.end.x)
+	var mid := r.get_center().x
+	for i in board.parts.size():
+		var p: Dictionary = board.parts[i]
+		if not board.alive(p) or int(p["layer"]) != DB.L_BOTTOM or _part_lifted(i) \
+				or String(DB.def(String(p["id"]))["shape"]) != "zone":
+			continue
+		var z: Rect2 = board.rect_of(p)
+		if z.end.x <= mid:
+			sp.x = maxf(sp.x, z.end.x + 3.0)
+		elif z.position.x >= mid:
+			sp.y = minf(sp.y, z.position.x - 1.0)
+	return sp
+
+
 func _draw_landing(font: Font) -> void:
 	# 結算帶：深藍底＋粗黑上緣；洞口做成奶油杯子
 	draw_rect(Rect2(G.FX0 - 11, G.LAND_Y, (G.FX1 - G.FX0) + 22, G.LAND_H), C_CAB_IN, true)
 	draw_line(Vector2(G.FX0 - 11, G.LAND_Y), Vector2(G.FX1 + 11, G.LAND_Y), C_INK, 5.0)
 	var w := (G.FX1 - G.FX0) / float(G.LAND_CELLS)
 	for i in G.LAND_CELLS:
-		var r := Rect2(G.FX0 + float(i) * w + 3.0, G.LAND_Y + 4.0, w - 6.0, G.LAND_H - 8.0)
-		var empty: bool = board.pocket_at(r.get_center().x).is_empty()
+		var r := Rect2(G.FX0 + float(i) * w + 3.0, SLOT_TOP, w - 6.0, G.LAND_Y + G.LAND_H - 4.0 - SLOT_TOP)
+		var pk: Dictionary = board.pocket_at(r.get_center().x)
+		var empty: bool = pk.is_empty() or _part_lifted(int(pk["idx"]))
 		var sm: float = board.slot_mul_at(r.get_center().x)
 		draw_rect(Rect2(r.position + Vector2(3, 3), r.size), Color(0.04, 0.03, 0.06, 0.40), true)
 		draw_rect(r, Color("#e2dff0") if not empty else _slot_color(sm), true)
 		draw_rect(r, C_INK, false, 3.0)
 		if board.slot_seals.has(i):
 			# 園方封條（v4.59）：整格警示斜紋＋紅牌「封」；終點站動物蓋上去時被下面的洞口畫蓋掉
-			HAZ.seal_slot(self, r, font)
+			HAZ.seal_slot(self, Rect2(r.position, Vector2(r.size.x, CatchBin.LIP_H * -1.0 - 3.0 + G.LAND_Y + G.LAND_H - SLOT_TOP)), font)
 		elif empty:
-			COMIC.ctext(self, font, r.get_center().x, r.get_center().y + 5.0, _slot_text(sm), 13 if sm >= 0.99 else 12,
+			# 旁邊的終點站動物可能蓋住半格：字置中在露出來的那一段，太窄就縮字
+			var sp := _slot_open_span(r)
+			var fs := 13 if sm >= 0.99 else 12
+			while fs > 8 and font.get_string_size(_slot_text(sm), HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > sp.y - sp.x:
+				fs -= 1
+			COMIC.ctext(self, font, (sp.x + sp.y) * 0.5, SLOT_NUM_Y, _slot_text(sm), fs,
 				C_WHITE if sm >= 1.99 else C_INK, 0.0)
 	# 洞口零件覆蓋在上面（只有 zone 是洞口，下層的效果帶不算）
-	for p in board.parts:
-		if not board.alive(p) or int(p["layer"]) != DB.L_BOTTOM:
+	for pi in board.parts.size():
+		var p: Dictionary = board.parts[pi]
+		if not board.alive(p) or int(p["layer"]) != DB.L_BOTTOM or _part_lifted(pi):
 			continue
 		var d: Dictionary = DB.def(String(p["id"]))
 		if String(d["shape"]) != "zone":
@@ -6187,8 +6671,12 @@ func _draw_landing(font: Font) -> void:
 		elif String(d["eff"]) == "pocket_chain":
 			tag_text = "連鎖"
 		ART.pocket(self, d, r, Time.get_ticks_msec() / 1000.0)
-		COMIC.ctext(self, font, r.get_center().x, r.get_center().y - 2.0, tag_text, 16, COMIC.INK, 0.0)
-		COMIC.ctext(self, font, r.get_center().x, r.get_center().y + 17.0, "+%d" % int(d["pts"]), 11, COMIC.CREAM, 2.0)
+		# 倍率（墨）＋點數（奶油）排同一行
+		var pts_text := "+%d" % int(d["pts"])
+		var tag_w := font.get_string_size(tag_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+		var tx := r.get_center().x - (tag_w + 5.0 + font.get_string_size(pts_text, HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x) * 0.5
+		COMIC.text(self, font, Vector2(tx, SLOT_NUM_Y + 1.0), tag_text, 13, COMIC.INK, 0.0)
+		COMIC.text(self, font, Vector2(tx + tag_w + 5.0, SLOT_NUM_Y + 1.0), pts_text, 11, COMIC.CREAM, 2.0)
 
 func _arc_band(ctr: Vector2, r0: float, r1: float, a0: float, seg: int) -> PackedVector2Array:
 	var pts := PackedVector2Array()
@@ -6318,14 +6806,14 @@ func _draw_rail_preview(font: Font) -> void:
 	if not (state == "aim" or test_mode):
 		return
 	var nr = _rail()
-	for q in [[1.0, COMIC.YEL, "滿力：貼過平頂，左上圓角落進最左欄"], [0.58, COMIC.SKY, "58%：平頂中段落進中央"]]:
+	for q in [[1.0, COMIC.YEL, "滿力：落在最左欄"], [0.58, COMIC.SKY, "58%：落在中央"]]:
 		var v0 := G.launch_speed(float(q[0]))
 		var sim = nr.simulate(v0)
 		var rail_pts: PackedVector2Array = sim["pts"]
 		var fl: PackedVector2Array = sim["flight"]
 		_dash_path(rail_pts, (q[1] as Color).lerp(Color(1, 1, 1, 1), 0.25), 3.0, 12.0, 9.0)
 		_dash_path(fl, (q[1] as Color), 2.5, 7.0, 8.0)
-		# 脫軌點打一個小圈，旁邊寫 theta
+		# 離手點打一個小圈，旁邊寫仰角
 		if rail_pts.size() > 0 and fl.size() > 0:
 			var o: Vector2 = fl[0]
 			draw_circle(o, 7.0, Color(1, 1, 1, 0.9))
@@ -6430,9 +6918,7 @@ func _draw_ball_row(font: Font) -> void:
 	if state == "select":
 		return
 	# 測試關球數是 ∞：托盤只畫接下來 8 顆，避免 999 顆全部排到畫面外
-	var show_max := balls_max
-	if test_mode:
-		show_max = mini(balls_max, ball_index + 8)
+	var show_max := _ball_row_end()
 	var n := show_max - mini(ball_index, show_max)
 	if n <= 0:
 		return
@@ -6513,54 +6999,140 @@ func _alive_phase(id: String) -> float:
 	return float(absi(hash(id)) % 6283) / 1000.0
 
 
-# 預覽的動物「用走的」追上指標：距離遠用跑的、貼近就慢慢走，停下來就站好呼吸。
-# 只影響畫面位置（ghost_vis），擺放判定與放手落點仍然是解算後的 drag_pos。
-func _tick_ghost_walk(delta: float) -> void:
-	if drag_idx < 0 and move_idx < 0:
-		ghost_on = false
-		ghost_step = 0.0
-		return
-	if drag_quiet:
-		# v6.9.4：手指還壓在手牌台上＝還沒把牠拿起來。這裡不能留 ghost_vis，
-		# 否則一離開手牌台就會從「被 solve_free 夾到底列」的那個點慢慢走過來，看起來像牠自己先跑上去
-		ghost_on = false
-		ghost_step = 0.0
-		return
+# 拿起來的動物只畫手上那一隻（_draw_ghost_beast），原地的本體、影子、標籤都先收起來；
+# 放開之後牠還在飄回去／落下的路上時也一樣，到了才換回原地那隻畫。任何時候都剛好看得到一隻。
+# 不能靠 place_unoccupy 的 cx = -99 把盤面那隻移出畫面：v6.6 起繪圖讀的是連續座標 px／py
+func _hand_lifted(i: int) -> bool:
+	return ghost_on and ghost_part < 0 and i < hand.size() and is_same(hand[i], ghost_card)
+
+
+func _part_lifted(i: int) -> bool:
+	return ghost_on and ghost_part >= 0 and i == ghost_part
+
+
+# 手上那隻的跟隨手感（純顯示）
+const GHOST_RATE := 28.0        # 追指標：越大越貼手
+const GHOST_HOME_RATE := 14.0   # 放開後飄回原位／落到定點
+const GHOST_SPEED := 2600.0     # 自己移動的上限 px/s：再遠也是滑過去，不會瞬移
+const GHOST_LEASH := 26.0       # 甩很快時最多落後指標這麼遠
+const GHOST_TURN_RATE := 20.0   # 大小與角度的過渡
+const GHOST_BOB := 3.4          # 被拉著走的上下頂高度與步伐 rad/s（跑／走）
+const GHOST_STEP_RUN := 9.5
+const GHOST_STEP_WALK := 5.25
+
+
+# 開始把一隻拉起來：從牠現在畫面上的位置、大小、面向接手
+func _ghost_start(card: Dictionary, part: int, from: Vector2, k: float, face: float, lift: float) -> void:
+	ghost_on = true
+	ghost_card = card
+	ghost_part = part
+	ghost_vis = from
+	ghost_k = k
+	ghost_face = face
+	ghost_bob = lift
+	ghost_ang = deg_to_rad(float(drag_rot if part < 0 else move_rot))
+	ghost_step = 0.0
+
+
+# 指標動了：該不該從原地拉起來。手牌要移動超過 TAP_MAX_DIST 才算拖，只是點一下時牠還站在原地
+func _ghost_pointer(pos: Vector2) -> void:
+	ghost_ptr_moved += pos.distance_to(ghost_ptr)
+	ghost_ptr = pos
+	if move_idx >= 0:
+		if not _part_lifted(move_idx):
+			_ghost_start({}, move_idx, move_origin_pos, 1.0, 1.0, 0.0)
+		if pos.distance_to(move_press_pos) > TAP_MAX_DIST:
+			ghost_moved = true
+	elif pos.distance_to(drag_press_pos) > TAP_MAX_DIST and not _hand_lifted(drag_idx):
+		var st: Dictionary = hand_walk[drag_idx] if drag_idx < hand_walk.size() else {}
+		_ghost_start(hand[drag_idx], -1, _hand_stand(drag_idx), _hand_beast_k(DB.def(String(hand[drag_idx]["id"]))) * 1.10,
+			float(st.get("face", 1.0)), float(st.get("lift", 0.0)))
+
+
+func _hand_stand(i: int) -> Vector2:
+	return Vector2(_hand_at_x(i), HAND_Y + 27.0)
+
+
+# 手上那隻離手牌台多近：0＝在盤面上（照落點預覽）、1＝在手牌台上（完全跟著手指）。
+# 中間的空隙平滑過渡；洞口動物的落點就在空隙裡，所以只留最後一小段
+func _ghost_tray() -> float:
+	var top := _hand_panel().position.y
+	var zone := String(DB.def(_ghost_id())["shape"]) == "zone"
+	return smoothstep(top - 18.0 if zone else G.FIELD_BOTTOM, top, ghost_ptr.y)
+
+
+func _ghost_id() -> String:
+	return String(board.parts[ghost_part]["id"]) if ghost_part >= 0 else String(ghost_card["id"])
+
+
+# 手上那隻追指標、放開後滑回原位或落到定點。
+# 只影響畫面（ghost_*）：擺放判定與放手落點仍然是解算後的 drag_pos
+func _tick_ghost_walk(raw_delta: float) -> void:
 	if not ghost_on:
-		ghost_on = true
-		ghost_vis = drag_pos
-		ghost_step = 0.0
 		return
-	var to := drag_pos - ghost_vis
+	var delta := ZART.ui_delta(raw_delta)
+	var hi := -1
+	for i in hand.size():
+		if _hand_lifted(i):
+			hi = i
+	if state != "build" or (ghost_part < 0 and hi < 0) \
+			or (ghost_part >= 0 and (ghost_part >= board.parts.size() or not board.alive(board.parts[ghost_part]))):
+		ghost_on = false
+		return
+	var held := (ghost_part >= 0 and move_idx == ghost_part) or (hi >= 0 and drag_idx == hi)
+	var hk := 1.0 if ghost_part >= 0 else _hand_beast_k(DB.def(_ghost_id()))
+	var goal := drag_pos
+	var k := 1.0
+	var ang := 0.0
+	var face := 1.0
+	if held:
+		ang = deg_to_rad(float(move_rot if ghost_part >= 0 else drag_rot))
+		if ghost_part >= 0 and not ghost_moved:
+			goal = move_origin_pos          # 還只是點一下：站在原地
+		else:
+			var s := _ghost_tray()
+			goal = drag_pos.lerp(ghost_ptr, s)
+			k = lerpf(1.0, hk * 1.10, s)
+	elif ghost_part >= 0:
+		goal = board.center_of(board.parts[ghost_part])
+		ang = deg_to_rad(float(board.parts[ghost_part]["rot"]))
+	else:
+		goal = _hand_stand(hi)
+		k = hk
+		if hi < hand_walk.size():
+			face = float(hand_walk[hi]["face"])
+	var to := goal - ghost_vis
 	var dist := to.length()
-	if dist <= 0.5:
-		ghost_vis = drag_pos
-		return
-	var far := dist > 72.0
-	var spd := 760.0 if far else 240.0
-	ghost_vis += to / dist * minf(dist, spd * delta)
-	# 最多落後 26px：甩滑鼠甩很快時牠是在後面小跑，不會被拖到半個盤面外
-	var back := ghost_vis - drag_pos
-	if back.length() > 26.0:
-		ghost_vis = drag_pos + back.normalized() * 26.0
-	ghost_step += delta * (19.0 if far else 10.5)
+	var go := minf(dist * (1.0 - exp(-(GHOST_RATE if held else GHOST_HOME_RATE) * delta)), GHOST_SPEED * delta)
+	# 手指甩得快：多出來的落差最多補手指這一格移動的量，畫面不會比手指跳得更遠
+	if held:
+		go += clampf(dist - go - GHOST_LEASH, 0.0, ghost_ptr_moved)
+	ghost_ptr_moved = 0.0
+	if dist > 0.01:
+		ghost_vis += to / dist * minf(dist, go)
+	var turn := 1.0 - exp(-GHOST_TURN_RATE * delta)
+	ghost_k = lerpf(ghost_k, k, turn)
+	ghost_ang = lerp_angle(ghost_ang, ang, turn)
+	ghost_face = move_toward(ghost_face, face, 12.0 * delta)
+	var bob := 0.0
+	if held and dist > 1.0:
+		ghost_step += delta * (GHOST_STEP_RUN if dist > 72.0 else GHOST_STEP_WALK)
+		bob = absf(sin(ghost_step)) * GHOST_BOB
+	ghost_bob = move_toward(ghost_bob, bob, HAND_LIFT_RATE * delta)
+	if not held and dist < 0.6 and absf(ghost_k - k) < 0.01 and absf(angle_difference(ghost_ang, ang)) < 0.02:
+		ghost_on = false
+	queue_redraw()
 
 
 func _alive_pose(id: String, t: float) -> Dictionary:
 	var d: Dictionary = DB.def(id)
 	var tp: Dictionary = ZART.tempo_of(id, d)
 	var tt := t + _alive_phase(id)
-	var hf := float(tp["hop_freq"])
-	var ha := float(tp["hop_amp"])
-	var hz := 3.4 if hf > 0.0 else (2.0 if float(tp["rest_hi"]) > 2.0 else 2.6)
-	var br := sin(tt * hz)
-	var hop := 0.0
-	var land := 1.0
-	if ha > 0.0:
-		hop = absf(sin(tt * hf)) * ha
-		land = hop / ha                     # 0＝剛落地、1＝跳到最高
-	var kx := 1.0 + br * 0.045 + (1.0 - land) * 0.05
-	var ky := 1.0 - br * 0.045 - (1.0 - land) * 0.05
+	var br := sin(tt * float(tp["breathe"]))
+	var hc: Vector2 = ZART.hop_curve(tt, tp)
+	var hop := hc.x * float(tp["hop_amp"])
+	var kx := 1.0 + br * 0.045 + hc.y * 0.05
+	var ky := 1.0 - br * 0.045 - hc.y * 0.05
 	return {"hop": hop, "kx": kx, "ky": ky, "t": tt}
 
 
@@ -6575,12 +7147,12 @@ func _draw_icon(ci: CanvasItem, id: String, at: Vector2, sz: float, rot: float =
 	# 小跳往上頂（卡片只有 74px 高，最多抬 6px 不會撞到上面那條色帶）、
 	# 呼吸讓圖示橫脹縱縮，再加一點左右搖，静止看截圖也看得出「牠在動」
 	var lif := minf(float(pose["hop"]) * sz * 0.9, 6.0)
-	var tilt := sin(pt * 6.2) * 0.022
+	var tilt := sin(pt * 3.1) * 0.022
 	ci.draw_set_transform(at + Vector2(0.0, -lif), rot + tilt,
 		Vector2(sz * float(pose["kx"]), sz * float(pose["ky"])))
 	if ART.sprite_kind(d) != "":
 		var st := "idle"
-		if ART.sprite_kind(d) == "sparrow" and fmod(pt, 1.15) < 0.28:
+		if ART.sprite_kind(d) == "sparrow" and fmod(pt, 2.3) < 0.5:
 			st = "open"
 		ART.sprite(ci, ART.sprite_kind(d), st, 34.0)
 		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
@@ -6661,80 +7233,101 @@ func _draw_hand(font: Font) -> void:
 		COMIC.text(self, font, Vector2(42, HAND_Y - 4.0),
 			"手牌 %d　派遣點 %d/%d　（擺上機台扣點・擺上去就從手牌收起來・其餘發射時進棄牌區）" % [hand.size(), place_left, place_cap()],
 			10, COMIC.RED if place_left <= 0 else COMIC.INK, 0.0)
-	for i in hand.size():
-		var r := _hand_rect(i)
-		var id := String(hand[i]["id"])
-		var d: Dictionary = DB.def(id)
-		var used := bool(hand[i]["placed"])
-		var lc: Color = DB.region_color(id)
-		var hnow := Time.get_ticks_msec() / 1000.0
-		var ph := _alive_phase(id) + float(i) * 1.7
-		# v6.9.3：拆掉卡片外框，動物站在手牌台上自由走動（位置由 _tick_hand_walk 算）
-		var ctr := Vector2(_hand_at_x(i), r.position.y + 27.0)
-		var wdir := _hand_walk_dir(i)
-		# 腳下影子（跟著腳走，動物一走影子就跟著滑）
-		draw_set_transform(Vector2(ctr.x, r.position.y + 45.0), 0.0, Vector2(1.0, 0.26))
-		draw_circle(Vector2.ZERO, 19.0, Color(0.06, 0.05, 0.08, 0.18))
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	# 分三層畫：全部影子 → 全部本體 → 全部標籤。動物走到重疊時，影子不會蓋到別隻身上，字也不會被身體蓋住
+	for layer in 3:
+		for i in hand.size():
+			if not _hand_lifted(i):
+				_draw_hand_card(font, i, layer)
+
+
+# 手牌台上的一張：layer 0＝影子與棲地底線、1＝本體、2＝名稱標籤
+func _draw_hand_card(font: Font, i: int, layer: int) -> void:
+	var r := _hand_rect(i)
+	var id := String(hand[i]["id"])
+	var d: Dictionary = DB.def(id)
+	var used := bool(hand[i]["placed"])
+	var lc: Color = DB.region_color(id)
+	var hnow := Time.get_ticks_msec() / 1000.0
+	var ph := _alive_phase(id) + float(i) * 1.7
+	# v6.9.3：拆掉卡片外框，動物站在手牌台上自由走動（位置由 _tick_hand_walk 算）
+	var ctr := Vector2(_hand_at_x(i), r.position.y + 27.0)
+	var walk: Dictionary = hand_walk[i] if i < hand_walk.size() else {}
+	var afford := used or can_afford(i)
+	var irot := 0.0
+	var kdrag := 1.0
+	if drag_idx == i and not used:
+		irot = deg_to_rad(float(int(hand[i].get("rot", 0))))
+		kdrag = 1.10
+	if layer == 0:
 		# 棲地色底線：天／陸／海一眼分得出來，又不像卡片框（跟著腳走，像踩著一條棲地）
 		draw_line(Vector2(ctr.x - 18.0, r.position.y + 45.0),
 			Vector2(ctr.x + 18.0, r.position.y + 45.0), lc, 3.0)
-		var afford := used or can_afford(i)
-		if used:
-			# 已放：動物淡掉（蓋一層奶油）
-			_draw_hand_beast(id, d, ctr, 1.0, 0.0, hnow, 0.0, 0.0)
-			draw_circle(ctr, 21.0, Color(0.94, 0.92, 0.88, 0.55))
-		else:
-			var irot := 0.0
-			var kdrag := 1.0
-			if drag_idx == i:
-				irot = deg_to_rad(float(int(hand[i].get("rot", 0))))
-				kdrag = 1.10
-			_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, ph, wdir)
-			if not afford:
-				# 派遣點不夠：動物蒙一層灰
-				draw_circle(ctr, 21.0, Color(0.55, 0.52, 0.64, 0.42))
-			if drag_idx == i:
-				# 抓起來：腳下一圈黃光，取代原本的黃框
-				draw_set_transform(Vector2(ctr.x, r.position.y + 46.0), 0.0, Vector2(1.0, 0.30))
-				draw_arc(Vector2.ZERO, 25.0, 0.0, TAU, 26,
-					Color(COMIC.YEL.r, COMIC.YEL.g, COMIC.YEL.b, 0.95), 4.0)
-				draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-			if int(hand[i].get("rot", 0)) != 0 and drag_idx == i:
-				COMIC.text(self, font, Vector2(ctr.x - 14.0, r.position.y + 12.0),
-					"%d°" % int(hand[i].get("rot", 0)), 10, COMIC.INK, 1.5)
-		# 一行標籤：名字（墨）＋效果（紅）跟著動物走，置中對齊，不壓在動物身上
-		var nm := String(d["name"])
-		var tag := "已放" if used else (_hand_label(d) if afford else "點數不足")
-		var fs := 11
-		var w1 := 0.0
-		var wid := 0.0
-		while true:
-			w1 = font.get_string_size(nm, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
-			wid = w1 + 4.0 + font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, fs - 1).x
-			if fs <= 7 or wid <= 122.0:
-				break
-			fs -= 1
-		var gx := ctr.x - wid * 0.5
-		var ty := r.position.y + 64.0
-		COMIC.text(self, font, Vector2(gx, ty), nm, fs, C_SLATE if used else COMIC.INK, 0.0)
-		COMIC.text(self, font, Vector2(gx + w1 + 4.0, ty), tag, fs - 1,
-			C_SLATE if (used or not afford) else COMIC.RED, 0.0)
-		_draw_dp_badge(self, font, Vector2(gx - 11.0, ty - 5.0), DB.dp(id), afford)
+		_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, 0.0 if used else ph, {} if used else walk, "shadow")
+		return
+	if layer == 2:
+		_draw_hand_label(font, i, ctr.x, r.position.y + 64.0, used, afford)
+		return
+	if used:
+		# 已放：動物淡掉（蓋一層奶油）
+		_draw_hand_beast(id, d, ctr, 1.0, 0.0, hnow, 0.0, {})
+		draw_circle(ctr, 21.0, Color(0.94, 0.92, 0.88, 0.55))
+	else:
+		_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, ph, walk)
+		if not afford:
+			# 派遣點不夠：動物蒙一層灰（沿著本體輪廓，不是一塊圓）
+			_draw_hand_beast(id, d, ctr, kdrag, irot, hnow, ph, walk, "dim")
+		if drag_idx == i:
+			# 抓起來：腳下一圈黃光，取代原本的黃框
+			draw_set_transform(Vector2(ctr.x, r.position.y + 46.0), 0.0, Vector2(1.0, 0.30))
+			draw_arc(Vector2.ZERO, 25.0, 0.0, TAU, 26,
+				Color(COMIC.YEL.r, COMIC.YEL.g, COMIC.YEL.b, 0.95), 4.0)
+			draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		if int(hand[i].get("rot", 0)) != 0 and drag_idx == i:
+			COMIC.text(self, font, Vector2(ctr.x - 14.0, r.position.y + 12.0),
+				"%d°" % int(hand[i].get("rot", 0)), 10, COMIC.INK, 1.5)
+
+
+# 一行標籤：名字（墨）＋效果（紅）跟著動物走，置中對齊，不壓在動物身上
+func _draw_hand_label(font: Font, i: int, cx: float, ty: float, used: bool, afford: bool) -> void:
+	var id := String(hand[i]["id"])
+	var d: Dictionary = DB.def(id)
+	var nm := String(d["name"])
+	var tag := "已放" if used else (_hand_label(d) if afford else "點數不足")
+	var fs := 11
+	var w1 := 0.0
+	var wid := 0.0
+	while true:
+		w1 = font.get_string_size(nm, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+		wid = w1 + 4.0 + font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, fs - 1).x
+		if fs <= 7 or wid <= 122.0:
+			break
+		fs -= 1
+	var gx := cx - wid * 0.5
+	COMIC.text(self, font, Vector2(gx, ty), nm, fs, C_SLATE if used else COMIC.INK, 0.0)
+	COMIC.text(self, font, Vector2(gx + w1 + 4.0, ty), tag, fs - 1,
+		C_SLATE if (used or not afford) else COMIC.RED, 0.0)
+	_draw_dp_badge(self, font, Vector2(gx - 11.0, ty - 5.0), DB.dp(id), afford)
 
 
 # 手牌台上的一隻：跟動物園同一張肖像，縮到 fit+寬度，會呼吸／小跳／走動（dir≠0 表示正在往那邊走）
 func _draw_hand_beast(id: String, d: Dictionary, ctr: Vector2, extra_k: float, rot: float,
-		t: float, ph: float, dir: float = 0.0) -> void:
+		t: float, ph: float, walk: Dictionary = {}, pass_name: String = "body") -> void:
 	var k := _hand_beast_k(d) * extra_k
 	var pose: Dictionary = _alive_pose(id, t)
-	var moving := absf(dir) > 0.01
-	var bob := absf(sin(t * 13.5)) * 2.6 if moving else 0.0   # 走的步伐上下頂
-	var flip := -1.0 if dir < -0.01 else 1.0                 # 往左走就翻面
-	var sway := sin(t * 2.3 + ph) * 0.0035 if not moving else sin(t * 11.0) * 0.05
-	draw_set_transform(ctr + Vector2(0.0, -float(pose["hop"]) * 0.45 - bob),
-		rot + sway, Vector2(k * float(pose["kx"]) * flip, k * float(pose["ky"])))
-	ZART.draw_portrait(self, d, float(pose["t"]))
+	var moving := absf(float(walk.get("dir", 0.0))) > 0.01
+	var lift := float(walk.get("lift", 0.0))                  # 小跳與步伐，由 _tick_hand_walk 算好
+	var flip := float(walk.get("face", 1.0))                  # 往左走就翻面，停下來維持原本的面向
+	var sway := sin(t * 1.15 + ph) * 0.0035 if not moving else sin(PI * float(walk["dist"]) / ZART.WALK_STRIDE) * 0.04
+	# 影子留在地面，只差一段位移；縮放、翻面、旋轉跟本體完全一樣
+	var at := ctr + (Vector2(3, 4) if pass_name == "shadow" else Vector2(0.0, -lift))
+	draw_set_transform(at, rot + sway, Vector2(k * float(pose["kx"]) * flip, k * float(pose["ky"])))
+	match pass_name:
+		"shadow":
+			ZART.draw_shadow(self, d, float(pose["t"]))
+		"dim":
+			ZART.draw_silhouette(self, d, float(pose["t"]), Color(0.55, 0.52, 0.64, 0.42))
+		_:
+			ZART.draw_portrait(self, d, float(pose["t"]))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
@@ -6792,15 +7385,12 @@ func _draw_status(font: Font) -> void:
 		"機台 %d 隻・派遣點 %d/%d" % [board.part_count(), place_left, place_cap()],
 		11, COMIC.RED if place_left <= 0 else C_INK, 0.0)
 
-	# v7.4：結算過場期間這個框「搬去中央了」，底部原位的靜態框先收起來，避免穿幫成兩個
-	if tally_intro <= 0.001:
+	# 結算時分數在算式條上，這個小盒收起來，免得同一個數字出現兩次
+	if state != "settle":
 		COMIC.rrect(self, SCORE_BOX, 14.0, C_WHITE)
 		COMIC.rrect_outline(self, SCORE_BOX, 14.0, C_INK, 4.0)
-		COMIC.ctext(self, font, SCORE_BOX.get_center().x, SCORE_BOX.position.y + 18.0,
-			"這投分數" if (state == "settle" or state == "tally") else "上一投分數", 10, C_SLATE, 0.0)
-		var shown: float = _live_shot()
-		if state != "settle":
-			shown = ball_scores[ball_scores.size() - 1] if ball_scores.size() > 0 else 0.0
+		COMIC.ctext(self, font, SCORE_BOX.get_center().x, SCORE_BOX.position.y + 18.0, "上一投分數", 10, C_SLATE, 0.0)
+		var shown: float = ball_scores[ball_scores.size() - 1] if ball_scores.size() > 0 else 0.0
 		COMIC.ctext(self, font, SCORE_BOX.get_center().x, SCORE_BOX.position.y + 41.0, "%d" % int(shown), 20, C_INK, 0.0)
 	# 結算時這個位置是算式條
 	if state != "settle":
@@ -6821,6 +7411,7 @@ func paint_overlay(ci: CanvasItem) -> void:
 	_draw_ghost(ci, font)
 	_draw_shot_bar(ci, font)
 	_draw_floaters(ci, font)
+	_draw_miss(ci, font)
 	_draw_sfx(ci, font)
 	_draw_relic_hud(ci, font)
 	_draw_message(ci, font)
@@ -6850,6 +7441,36 @@ func _draw_tips(ci: CanvasItem, font: Font) -> void:
 	_draw_relic_tip(ci, font)
 	if debug:
 		_draw_debug(ci, font)
+
+
+const TIP_GAP := 20.0    # 說明視窗離動物多遠（留給尖角）
+
+
+# 說明視窗正在講的那一隻，現在畫在哪裡
+func _tip_target() -> Rect2:
+	if hover_idx >= 0:
+		var p: Dictionary = board.parts[hover_idx]
+		var r: Rect2 = board.rect_of(p)
+		if String(DB.def(String(p["id"]))["shape"]) == "zone":
+			return r.merge(Rect2(r.position.x, G.LAND_Y - 20.0, r.size.x, G.LAND_H + 20.0))
+		return r.grow(6.0)   # 外框、耳朵與刺會超出佔格一點
+	if hover_card >= 0:
+		var d: Dictionary = DB.def(String(hand[hover_card]["id"]))
+		var s := ZART.foot_px(d) * _hand_beast_k(d)
+		if ART.sprite_kind(d) != "":   # 貼圖畫得比佔格大（畫布四周留白約 15%）
+			s = s.max(Vector2.ONE * ART.sprite_width(ART.sprite_kind(d), ZART.foot_px(d).x) * 0.85 * _hand_beast_k(d))
+		return Rect2(_hand_stand(hover_card) - s * 0.5, s).grow(8.0)
+	var w := (G.FX1 - G.FX0) / float(G.LAND_CELLS)
+	return Rect2(G.FX0 + float(hover_seal) * w, SLOT_TOP, w, G.LAND_Y + G.LAND_H - SLOT_TOP)
+
+
+# 說明視窗放哪裡：在牠上面，上面放不下才放下面（多讓出名稱小標的高度）
+func _tip_box(who: Rect2, size: Vector2) -> Rect2:
+	var cx := hover_box_x if hover_idx < 0 and hover_card >= 0 else who.get_center().x
+	var y := who.position.y - TIP_GAP - size.y
+	if y < 8.0:
+		y = minf(who.end.y + TIP_GAP + 20.0, G.VIEW_H - size.y - 8.0)
+	return Rect2(Vector2(clampf(cx - size.x * 0.5, 8.0, G.VIEW_W - size.x - 8.0), y), size)
 
 
 # 游標懸浮說明：滑到盤面上的零件（或手牌）就跳出功能視窗
@@ -6900,6 +7521,13 @@ func _draw_tooltip(ci: CanvasItem, font: Font) -> void:
 	var y := clampf(mpos.y - box_h - 16.0, 8.0, G.VIEW_H - box_h - 8.0)
 	if y < 8.0:
 		y = 8.0
+	if state == "build" and tip_pos.x < 0.0:
+		# 尖角指著那一隻現在的位置，不是指標；框放牠上面，上面放不下才放下面，都不蓋住牠
+		var who := _tip_target()
+		var at := _tip_box(who, Vector2(box_w, box_h))
+		x = at.position.x
+		y = at.position.y
+		mpos = Vector2(who.get_center().x, who.position.y if at.end.y <= who.position.y else who.end.y)
 	if state == "codex" and hover_codex >= 0 and tip_pos.x < 0.0 and y + box_h > mpos.y - 4.0:
 		# 上面放不下（前幾列）：改放在卡片下方，尾巴朝上指回卡片
 		var cr2 := _codex_rect(hover_codex, _codex_part_ids().size()).intersection(CDX_VIEW)
@@ -7197,9 +7825,53 @@ func _shape_name(shape: String, d: Dictionary) -> String:
 	return "夥伴"
 
 
+# 手上那一隻（拖曳中、以及放開後還在路上時）：跟動物園同一張肖像、同一套節奏
+func _draw_ghost_beast(ci: CanvasItem) -> void:
+	if not ghost_on or (ghost_part >= board.parts.size()):
+		return
+	var id := _ghost_id()
+	var d: Dictionary = DB.def(id)
+	var kind := ART.sprite_kind(d)
+	# 穿過型／終點站也畫肖像：原地那隻已經收起來，只畫空框會變成整隻不見
+	if kind == "" and d.get("look", {}).is_empty():
+		return
+	var pose := _alive_pose(id, Time.get_ticks_msec() / 1000.0)
+	# 轉身時橫向最窄留 0.15，不會變成一條線
+	var fx := maxf(absf(ghost_face), 0.15) * (-1.0 if ghost_face < 0.0 else 1.0)
+	var sc := Vector2(float(pose["kx"]) * fx, float(pose["ky"])) * ghost_k
+	var up := -float(pose["hop"]) * lerpf(HAND_HOP_K, 0.8, clampf(ghost_k, 0.0, 1.0)) - ghost_bob
+	# 影子：跟本體同一個輪廓，留在地面不跟著跳，走／跳的時候看得出離地
+	ci.draw_set_transform(ghost_vis + Vector2(6, 7) * ghost_k, ghost_ang, sc)
+	ZART.draw_shadow(ci, d, float(pose["t"]))
+	ci.draw_set_transform(ghost_vis + Vector2(0.0, up), ghost_ang, sc)
+	if kind != "":
+		# 貼圖型動物（大象、麻雀）：直接畫自己，看得出象鼻／身體朝哪
+		ART.sprite(ci, kind, "idle", ART.sprite_width(kind, float(board.foot(id, 0).x) * G.CELL), 0.9)
+	else:
+		if String(d["shape"]) in ["field", "zone"]:
+			# 場地牌是半透明的，深色動物（企鵝）疊在夜色盤面上會看不見：先墊一層奶油底
+			ZART.draw_silhouette(ci, d, float(pose["t"]), Color(COMIC.CREAM, 0.72))
+		ZART.draw_portrait(ci, d, float(pose["t"]))
+	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+# 名稱與角度小標：奶油底黑字，貼在 r 上方
+func _draw_ghost_tag(ci: CanvasItem, font: Font, d: Dictionary, rot: int, r: Rect2) -> void:
+	var gl := "%s %d°" % [String(d["name"]), rot]
+	var gw := font.get_string_size(gl, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x + 12.0
+	var gr := Rect2(clampf(r.position.x, HUD_LEFT, BLOCK_AREA.end.x - gw), r.position.y - 19.0, gw, 17.0)
+	if gr.position.y < BLOCK_AREA.position.y:
+		gr.position.y = r.end.y + 2.0   # 貼著盤面頂端：改放下面，不碰魔王橫幅
+	ci.draw_rect(gr, COMIC.CREAM, true)
+	ci.draw_rect(gr, COMIC.INK, false, 2.0)
+	ci.draw_string(font, Vector2(gr.position.x + 6.0, gr.position.y + 12.0), gl,
+		HORIZONTAL_ALIGNMENT_LEFT, -1, 10, COMIC.INK)
+
+
 func _draw_ghost(ci: CanvasItem, font: Font) -> void:
 	if drag_idx < 0 and move_idx < 0:
-		# 剛放失敗：動物已經回去了，標記與原因再留一下
+		_draw_ghost_beast(ci)      # 還在滑回去／落下的路上
+		# 剛放失敗：標記與原因再留一下
 		if block_hint_t > 0.0 and state == "build":
 			_draw_block_marks(ci, block_hint["check"], block_hint["rect"])
 			_draw_block_tag(ci, font, block_hint["rect"], String(block_hint["text"]))
@@ -7213,12 +7885,17 @@ func _draw_ghost(ci: CanvasItem, font: Font) -> void:
 		id = String(board.parts[move_idx]["id"])
 		rot = move_rot
 	var d: Dictionary = DB.def(id)
-	if drag_quiet:
-		# v6.9.4：手指還在手牌台上時不畫預覽。訊號是「要放回手牌」，
-		# 而且這時 drag_pos 已被夾到盤面底列，硬畫就會變成「沒抓就先站在盤面上」
-		return
 	var ex: Rect2 = board.extent_of(d, rot)
-	var why := _drag_block_text()
+	if drag_quiet:
+		# 手指在手牌台上＝要放回去：只有動物跟著手指走，不畫區域、紅框、警告
+		_draw_ghost_beast(ci)
+		if rot != 0 and ghost_on:
+			_draw_ghost_tag(ci, font, d, rot, Rect2(ghost_vis + ex.position * ghost_k, ex.size * ghost_k))
+		return
+	# 手牌台與盤面之間的空隙：還在路上，先不要喊「放不下」（洞口動物的落點就在這裡，照常提示）
+	var tray := _ghost_tray() if ghost_on else 0.0
+	var calm := String(d["shape"]) != "zone" and ghost_ptr.y > G.FIELD_BOTTOM
+	var why := "" if calm else _drag_block_text()
 	var r := Rect2(drag_pos + ex.position, ex.size)
 	# 這隻動物能放的區域：區域色粗虛線框（放錯區時更醒目）；多區域動物每區都畫一條
 	for rg in DB.regions_of(id):
@@ -7230,8 +7907,8 @@ func _draw_ghost(ci: CanvasItem, font: Font) -> void:
 			G.FX1 - G.FX0 - 6.0, float(rr.y - rr.x) * G.CELL - 6.0)
 		var rc: Color = DB.region_info(rs)["color"]
 		ci.draw_rect(band, Color(rc.r, rc.g, rc.b, 0.10), true)
-		_dash_rect(ci, band, Color(rc.r, rc.g, rc.b, 0.95 if drag_region_ok else 1.0),
-			3.0 if drag_region_ok else 5.0)
+		_dash_rect(ci, band, Color(rc.r, rc.g, rc.b, 0.95 if drag_region_ok or calm else 1.0),
+			3.0 if drag_region_ok or calm else 5.0)
 		var tag := "%s區・%s" % [String(DB.region_info(rs)["short"]), String(DB.region_info(rs)["name"])]
 		var tw := font.get_string_size(tag, HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x + 14.0
 		var tr := Rect2(band.end.x - tw - 6.0, band.position.y + 6.0, tw, 19.0)
@@ -7240,40 +7917,13 @@ func _draw_ghost(ci: CanvasItem, font: Font) -> void:
 		ci.draw_string(font, Vector2(tr.position.x + 7.0, tr.position.y + 14.0), tag,
 			HORIZONTAL_ALIGNMENT_LEFT, -1, 11, COMIC.INK)
 	var c := Color(0.20, 0.85, 0.62, 0.26) if drag_valid else Color(1.0, 0.32, 0.30, 0.26)
-	if drag_quiet:
-		c = Color(1, 1, 1, 0.16)
 	# v6.9.1：不再畫「格子」——沒有外框、沒有佔格方塊、沒有碰撞輪廓，
 	# 只有牠自己站在腳下那圈影子上；放不下時才補一圈紅色虛線，紅色留給真的不能放的地方。
+	_draw_ghost_beast(ci)
 	var gv: Vector2 = ghost_vis
-	var walking := gv.distance_to(drag_pos) > 1.0
-	var walk_bob := absf(sin(ghost_step)) * 3.4 if walking else 0.0
-	var gshape := String(d["shape"])
-	var gportrait: bool = ART.sprite_kind(d) == "" and not d.get("look", {}).is_empty() \
-		and gshape != "field" and gshape != "zone"
-	var foot_r := maxf(10.0, minf(r.size.x, r.size.y) * 0.38)
-	var lift := clampf(walk_bob / 5.0, 0.0, 1.0)
-	# 腳下影子：走／跳的時候縮小、變淡，看得出離地
-	ci.draw_set_transform(Vector2(gv.x, r.end.y - 4.0), 0.0, Vector2(1.0, 0.34))
-	ci.draw_circle(Vector2.ZERO, foot_r * (1.0 - lift * 0.16), Color(0.05, 0.04, 0.08, 0.26 - lift * 0.10))
-	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	# v6.9：預覽畫「活著的牠」——跟動物園同一張肖像、同一套節奏（呼吸＋小跳）
-	if gportrait:
-		var gt := Time.get_ticks_msec() / 1000.0
-		var gp := _alive_pose(id, gt)
-		ci.draw_set_transform(gv + Vector2(0.0, -float(gp["hop"]) * 0.8 - walk_bob),
-			deg_to_rad(float(rot)), Vector2(float(gp["kx"]), float(gp["ky"])))
-		ZART.draw_portrait(ci, d, float(gp["t"]))
-		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	# 貼圖型動物（大象、麻雀）：直接畫自己，看得出象鼻／身體朝哪
-	if ART.sprite_kind(d) != "":
-		var sp := _alive_pose(id, Time.get_ticks_msec() / 1000.0)
-		ci.draw_set_transform(gv + Vector2(0.0, -float(sp["hop"]) * 0.8 - walk_bob),
-			deg_to_rad(float(rot)), Vector2(float(sp["kx"]), float(sp["ky"])))
-		ART.sprite(ci, ART.sprite_kind(d), "idle",
-			ART.sprite_width(ART.sprite_kind(d), float(board.foot(id, 0).x) * G.CELL), 0.9)
-		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	var gportrait: bool = ART.sprite_kind(d) == "" and not d.get("look", {}).is_empty()
 	# 放不下：才畫紅色虛線框＋淡紅罩
-	if not drag_valid and not drag_quiet:
+	if not drag_valid and not calm:
 		_dash_rect(ci, r, Color(0.90, 0.14, 0.16, 0.95), 3.0)
 		ci.draw_rect(r, Color(1.0, 0.26, 0.24, 0.18), true)
 	var dc: Color = d["color"]
@@ -7323,22 +7973,16 @@ func _draw_ghost(ci: CanvasItem, font: Font) -> void:
 					ci.draw_arc(ctr, peg_r, 0.0, TAU, 18, Color(1, 1, 1, 0.4), 1.2)
 	# 方向箭頭：旋轉零件時一眼看出朝哪個方向（對稱零件也看得出來）
 	var dirv := Vector2(cos(ang - PI * 0.5), sin(ang - PI * 0.5))
+	var as_k := 1.0 - tray            # 從手牌台拉上來的途中，箭頭跟著慢慢長出來
 	var ar := short * 0.5 - 6.0
 	var perp := Vector2(-dirv.y, dirv.x)
 	var atip := ctr + dirv * ar
 	# 黃底墨框：紅色留給「放不下」，方向箭頭不會被看成警告
-	COMIC.poly(ci, PackedVector2Array([atip, atip - dirv * 12.0 + perp * 7.0,
-		atip - dirv * 12.0 - perp * 7.0]), COMIC.YEL, 2.0)
-	# 名稱小標：奶油底黑字
-	var gl := "%s %d°" % [String(d["name"]), rot]
-	var gw := font.get_string_size(gl, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x + 12.0
-	var gr := Rect2(clampf(r.position.x, HUD_LEFT, BLOCK_AREA.end.x - gw), r.position.y - 19.0, gw, 17.0)
-	if gr.position.y < BLOCK_AREA.position.y:
-		gr.position.y = r.end.y + 2.0   # 貼著盤面頂端：改放下面，不碰魔王橫幅
-	ci.draw_rect(gr, COMIC.CREAM, true)
-	ci.draw_rect(gr, COMIC.INK, false, 2.0)
-	ci.draw_string(font, Vector2(gr.position.x + 6.0, gr.position.y + 12.0), gl,
-		HORIZONTAL_ALIGNMENT_LEFT, -1, 10, COMIC.INK)
+	if as_k > 0.1:
+		COMIC.poly(ci, PackedVector2Array([atip, atip - dirv * 12.0 * as_k + perp * 7.0 * as_k,
+			atip - dirv * 12.0 * as_k - perp * 7.0 * as_k]), COMIC.YEL, 2.0)
+	var gr0 := Rect2(ghost_vis + ex.position * ghost_k, ex.size * ghost_k)
+	_draw_ghost_tag(ci, font, d, rot, Rect2(r.position.lerp(gr0.position, tray), r.size.lerp(gr0.size, tray)))
 	if String(d["shape"]) == "zone":
 		ci.draw_rect(Rect2(r.position.x, G.LAND_Y, r.size.x, G.LAND_H), Color(c.r, c.g, c.b, 0.40), true)
 		ci.draw_rect(Rect2(r.position.x, G.LAND_Y, r.size.x, G.LAND_H), COMIC.INK, false, 2.5)
@@ -7465,11 +8109,19 @@ func _dash_rect(ci: CanvasItem, r: Rect2, col: Color, wd: float) -> void:
 		y += seg + gap
 
 
-# 整投算式條要顯示的數字（接力 × 聲勢（× 管理費）＝ 這投分數）。資料來自 ball_mgr.shot_state()，分數走 _live_shot()。
+# 整投算式條要顯示的數字（接力 × 聲勢（× 管理費）＝ 碰撞總分）。
+# 已進站的小豬也只算碰撞與落地基礎分：洞口加成與終點站倍率留到結算演出才揭曉，進站那一刻數字不會跳。
+# 測試關不播演出，直接顯示含終點站的實際分數。
 # 聲勢平常有小數，直接取整會讓「32 × 1234」跟分數對不上，所以只在需要時多寫幾位小數，保證照著乘就等於分數
 func _shot_eq() -> Dictionary:
 	var st: Dictionary = balls.shot_state()
-	st["score"] = _live_shot()
+	if not test_mode:
+		var later := 0.0          # 已進站小豬還沒揭曉的加減
+		for q in tally_queue:
+			later += float(q["total"]) - TPlan.coll_hype(q)
+		st["banked"] = float(st["banked"]) - later
+		st["hype"] = float(st["hype"]) - later
+	st["score"] = _taxed(score.shot_score(float(st["hype"])))
 	st["relay_mul"] = score.relay_mul
 	st["hype_s"] = _eq_hype(float(st["hype"]), int(st["relay"]), score_tax, float(st["score"]))
 	return st
@@ -7491,26 +8143,35 @@ func _fit_fs(font: Font, s: String, w: float, fs: int, lo: int = 8) -> int:
 	return fs
 
 
+# 算式條的格子：接力、聲勢（、管理費）、分數
+static func _shot_cells(taxed: bool) -> Array:
+	var ws: Array = [118.0, 158.0, 88.0, 178.0] if taxed else [130.0, 200.0, 230.0]
+	var out: Array = []
+	var x := SHOT_BAR.position.x + 10.0
+	for w in ws:
+		out.append(Rect2(x, SHOT_BAR.position.y + 9.0, w, SHOT_BAR.size.y - 18.0))
+		x += float(w) + (26.0 if taxed else 30.0)
+	return out
+
+
 # 小豬運行中與結算時的算式條：固定在畫面最底下（鏡頭放大時也是），
 # 鏡頭跟著第一隻小豬，牠永遠在這條上面；魔王橫幅、發射軌道出口也都在別處
 func _draw_shot_bar(ci: CanvasItem, font: Font) -> void:
-	if state != "flying" and state != "settle":
+	# 結算演出開始：「碰撞總分」那一格由結算面板接手移到中央，其餘往下收走
+	var leave := state == "tally" and tally_on and not _tally_done() and tally_intro < 0.5
+	if state != "flying" and state != "settle" and not leave:
 		return
 	var eq := _shot_eq()
 	var settling := state == "settle"
 	var u := 1.0 / maxf(cam_zoom, 0.01)
-	ci.draw_set_transform(cam_focus - Vector2(G.VIEW_W, G.VIEW_H) * 0.5 * u, 0.0, Vector2(u, u))
+	var down := 150.0 * tally_intro * 2.0 if leave else 0.0
+	ci.draw_set_transform(cam_focus + (Vector2(0, down) - Vector2(G.VIEW_W, G.VIEW_H) * 0.5) * u, 0.0, Vector2(u, u))
 	COMIC.rrect(ci, Rect2(SHOT_BAR.position + Vector2(0, 6), SHOT_BAR.size), 18.0, Color(0.03, 0.02, 0.06, 0.60))
 	COMIC.rrect(ci, SHOT_BAR, 18.0, C_WHITE)
 	COMIC.rrect_outline(ci, SHOT_BAR, 18.0, C_INK, 5.0)
 	var taxed := score_tax < 0.999
-	var ws: Array = [118.0, 158.0, 88.0, 178.0] if taxed else [130.0, 200.0, 230.0]
 	var gap := 26.0 if taxed else 30.0
-	var cells: Array = []
-	var x := SHOT_BAR.position.x + 10.0
-	for w in ws:
-		cells.append(Rect2(x, SHOT_BAR.position.y + 9.0, w, SHOT_BAR.size.y - 18.0))
-		x += float(w) + gap
+	var cells := _shot_cells(taxed)
 	for i in cells.size() - 1:
 		COMIC.ctext(ci, font, (cells[i] as Rect2).end.x + gap * 0.5, SHOT_BAR.position.y + 59.0,
 			"＝" if i == cells.size() - 2 else "×", 22, C_INK, 0.0)
@@ -7540,23 +8201,69 @@ func _draw_shot_bar(ci: CanvasItem, font: Font) -> void:
 	_shot_cell(ci, font, cells[1], COMIC.PAPER, C_INK, "聲勢", String(eq["hype_s"]), hsub, 30)
 	if taxed:
 		_shot_cell(ci, font, cells[2], C_BOSS_RED, COMIC.CREAM, "管理費", "×%.2f" % score_tax, "園方抽成", 22)
-	# 分數：結算時從聲勢往上跑到乘完的數字，再蓋章彈一下
+	if leave:
+		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		return
 	var got := float(eq["score"])
 	var shown := got
 	var tpop := 1.0
-	if settling:
-		var k := clampf((state_t - 0.10) / 0.35, 0.0, 1.0)
-		shown = lerpf(minf(float(eq["hype"]), got), got, k * k)
-		tpop = 1.0 + 0.25 * clampf(1.0 - (state_t - 0.45) / 0.18, 0.0, 1.0) if k >= 1.0 else 1.0
 	var enough := level_score + got >= target
 	var tsub := "暫計・還沒乘終點站"
-	if settling:
-		tsub = "乘上接力…" if state_t < 0.45 else ("突破！" if enough else "加進本關累計")
-		if got <= 0.0:
-			tsub = "沒有分數"
+	if test_mode:
+		tsub = "暫計"
+	elif settling:
+		tsub = "準備結算…" if got > 0.0 else "沒有分數"
 	elif enough:
 		tsub = "照這樣就能突破！"
-	_shot_cell(ci, font, cells.back(), COMIC.YEL if enough else Color("#fff0c2"), C_INK, "這投分數", "%d" % int(shown), tsub, 36, tpop)
+	var tcol: Color = COMIC.YEL if enough else Color("#fff0c2")
+	if miss_drop_t < MISS_LIFE:
+		# 有小豬沒進站：從扣掉前的分數往下掉，格子轉紅彈一下
+		shown = got + _miss_left()
+		tpop = 1.0 + 0.32 * clampf(1.0 - miss_drop_t / 0.22, 0.0, 1.0)
+		tsub = "沒進站，扣掉 %d" % roundi(miss_drop)
+		if miss_drop_t < MISS_ROLL:
+			tcol = Color("#ffb3b3")
+	_shot_cell(ci, font, cells.back(), tcol, C_INK, "這投分數" if test_mode else "碰撞總分", "%d" % int(shown), tsub, 36, tpop)
+	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+# 沒進站扣分牌：畫在小豬離場的地方。用螢幕座標畫，鏡頭放大、小豬在畫面外時都夾在看得到的範圍內
+func _draw_miss(ci: CanvasItem, font: Font) -> void:
+	if not state in ["flying", "settle", "tally"]:
+		return
+	var u := 1.0 / maxf(cam_zoom, 0.01)
+	var o := cam_focus - Vector2(G.VIEW_W, G.VIEW_H) * 0.5 * u
+	var used: Array = []
+	for m in miss_fx:
+		var n := int(m["n"])
+		var why := String(m["why"])
+		var num := "-%d" % n
+		var w := font.get_string_size(why, HORIZONTAL_ALIGNMENT_LEFT, -1, 18).x
+		if n > 0:
+			w = maxf(w, font.get_string_size(num, HORIZONTAL_ALIGNMENT_LEFT, -1, 52).x)
+		var size := Vector2(w + 36.0, 92.0 if n > 0 else 40.0)
+		var c: Vector2 = ((m["p"] as Vector2) - o) / u - Vector2(0, size.y * 0.5 + 24.0)
+		c.x = clampf(c.x, MISS_AREA.position.x + size.x * 0.5, MISS_AREA.end.x - size.x * 0.5)
+		c.y = clampf(c.y, MISS_AREA.position.y + size.y * 0.5, MISS_AREA.end.y - size.y * 0.5)
+		var r := Rect2(c - size * 0.5, size)
+		for q in used:                       # 兩隻同時沒進站：往上疊，貼頂就往下
+			if r.intersects(q):
+				r.position.y = (q as Rect2).position.y - size.y - 10.0
+				if r.position.y < MISS_AREA.position.y:
+					r.position.y = (q as Rect2).end.y + 10.0
+		used.append(r)
+		var t := float(m["t"])
+		var sc := lerpf(1.8, 1.0, pow(clampf(t / 0.12, 0.0, 1.0), 2.0)) * clampf((MISS_LIFE - t) / 0.12, 0.0, 1.0)
+		if sc <= 0.02:
+			continue
+		ci.draw_set_transform(o + r.get_center() * u, -0.05, Vector2(u, u) * sc)
+		var b := Rect2(-size * 0.5, size)
+		COMIC.rrect(ci, Rect2(b.position + Vector2(0, 6), b.size), 14.0, Color(0.03, 0.02, 0.06, 0.6))
+		COMIC.rrect(ci, b, 14.0, C_WHITE)
+		COMIC.rrect_outline(ci, b, 14.0, C_INK, 5.0)
+		if n > 0:
+			COMIC.ctext(ci, font, 0.0, 10.0, num, 52, C_BOSS_RED, 0.0)
+		COMIC.ctext(ci, font, 0.0, b.end.y - 14.0, why, 18, C_INK, 0.0)
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
@@ -8875,8 +9582,7 @@ func _zoo_open() -> void:
 	if move_idx >= 0:
 		_move_hold_cancel()
 	pend_move_idx = -1
-	hover_btn = ""
-	hover_codex = -1
+	_clear_hover()
 	zoo.open_zoo()
 	queue_redraw()
 

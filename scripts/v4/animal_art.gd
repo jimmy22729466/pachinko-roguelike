@@ -45,7 +45,8 @@ static func _tex(kind: String) -> Texture2D:
 # 在「目前這個 draw 變換」的原點畫貼圖型動物，w＝畫面上要幾像素寬（會等比縮放）
 # state：大象 idle／fire；麻雀 idle（收翅）／open（張翅）／hit（被打到）
 static func sprite(ci: CanvasItem, kind: String, state: String, w: float,
-		alpha: float = 1.0, squash: Vector2 = Vector2.ONE) -> void:
+		alpha: float = 1.0, squash: Vector2 = Vector2.ONE, tint: Color = Color.WHITE) -> void:
+	# tint 給近黑色就是影子：同一張圖的透明輪廓，形狀一定跟本體一樣
 	var t: Texture2D = _tex("%s_%s" % [kind, state])
 	if t == null:
 		t = _tex("%s_idle" % kind)
@@ -54,7 +55,33 @@ static func sprite(ci: CanvasItem, kind: String, state: String, w: float,
 	var s := w / SPRITE_BOX
 	var hx := SPRITE_BOX * 0.5 * s * squash.x
 	var hy := SPRITE_BOX * 0.5 * s * squash.y
-	ci.draw_texture_rect(t, Rect2(-hx, -hy, hx * 2.0, hy * 2.0), false, Color(1, 1, 1, alpha))
+	ci.draw_texture_rect(t, Rect2(-hx, -hy, hx * 2.0, hy * 2.0), false, Color(tint, alpha))
+
+
+# 貼圖不透明部分的輪廓（中心在原點、畫布寬＝1）：給「有沒有點到牠」用
+static var _sprite_polys := {}
+static func sprite_polys(kind: String, state: String) -> Array:
+	var key := "%s_%s" % [kind, state]
+	if _sprite_polys.has(key):
+		return _sprite_polys[key]
+	var out: Array = []
+	var t := _tex(key)
+	var img: Image = t.get_image() if t != null else null
+	if img != null and not img.is_empty():
+		if img.is_compressed():
+			img.decompress()
+		img.resize(128, 128, Image.INTERPOLATE_BILINEAR)
+		var bm := BitMap.new()
+		bm.create_from_image_alpha(img, 0.3)
+		for q in bm.opaque_to_polygons(Rect2i(0, 0, 128, 128), 1.0):
+			var pts := PackedVector2Array()
+			for v in q:
+				pts.append(v / 128.0 - Vector2(0.5, 0.5))
+			out.append(pts)
+	if out.is_empty():
+		out = [disc_loop(Vector2.ZERO, 0.42)]
+	_sprite_polys[key] = out
+	return out
 
 
 # 每種貼圖動物「畫多大」：以一個格子寬（G.CELL）為基準
@@ -68,9 +95,46 @@ static func sprite_width(kind: String, foot_px: float) -> float:
 
 
 # ---------- 本體後面 ----------
+# 特徵只在 back_items() 定義一次：back() 拿去畫、outline() 拿去算影子輪廓，兩者才不會長得不一樣
 static func back(ci: CanvasItem, look: Dictionary, ctr: Vector2, r: float, col: Color, t: float = 0.0) -> void:
+	for it in back_items(look, ctr, r, col, t):
+		match String(it["k"]):
+			"poly":
+				COMIC.poly(ci, it["pts"], it["fill"], it["w"])
+			"disc":
+				COMIC.disc(ci, it["c"], it["r"], it["fill"], it["w"])
+			"dot":
+				ci.draw_circle(it["c"], it["r"], it["fill"])
+			"line":
+				ci.draw_line(it["a"], it["b"], it["fill"], it["w"])
+			"arc":
+				ci.draw_arc(it["c"], it["r"], it["a0"], it["a1"], it["n"], it["fill"], it["w"])
+
+
+static func _add_poly(out: Array, pts: PackedVector2Array, fill: Color, w: float) -> void:
+	out.append({"k": "poly", "pts": pts, "fill": fill, "w": w})
+
+
+static func _add_disc(out: Array, c: Vector2, r: float, fill: Color, w: float) -> void:
+	out.append({"k": "disc", "c": c, "r": r, "fill": fill, "w": w})
+
+
+static func _add_dot(out: Array, c: Vector2, r: float, fill: Color) -> void:
+	out.append({"k": "dot", "c": c, "r": r, "fill": fill})
+
+
+static func _add_line(out: Array, a: Vector2, b: Vector2, fill: Color, w: float) -> void:
+	out.append({"k": "line", "a": a, "b": b, "fill": fill, "w": w})
+
+
+static func _add_arc(out: Array, c: Vector2, r: float, a0: float, a1: float, n: int, fill: Color, w: float) -> void:
+	out.append({"k": "arc", "c": c, "r": r, "a0": a0, "a1": a1, "n": n, "fill": fill, "w": w})
+
+
+static func back_items(look: Dictionary, ctr: Vector2, r: float, col: Color, t: float = 0.0) -> Array:
+	var out: Array = []
 	if look.is_empty():
-		return
+		return out
 	var dark := col.darkened(0.35)
 	# 尖刺：刺蝟／海膽，一圈墨邊三角
 	var n := int(look.get("spikes", 0))
@@ -82,11 +146,11 @@ static func back(ci: CanvasItem, look: Dictionary, ctr: Vector2, r: float, col: 
 			var a1 := a + PI / float(n) * 0.75
 			tri = PackedVector2Array([ctr + Vector2(cos(a0), sin(a0)) * r * 0.82,
 				ctr + Vector2(cos(a), sin(a)) * r * 1.42, ctr + Vector2(cos(a1), sin(a1)) * r * 0.82])
-			COMIC.poly(ci, tri, dark, 2.0)
+			_add_poly(out, tri, dark, 2.0)
 	# 鬃毛：獅子，一圈鋸齒色塊
 	if bool(look.get("mane", false)):
 		var mane := COMIC.burst(ctr, r * 1.36, 14, 0.80)
-		COMIC.poly(ci, mane, Color("#e8892f"), 3.0)
+		_add_poly(out, mane, Color("#e8892f"), 3.0)
 	# 尾屏：孔雀，上半圈扇形羽毛＋眼斑
 	if bool(look.get("fan", false)):
 		for i in 7:
@@ -94,40 +158,40 @@ static func back(ci: CanvasItem, look: Dictionary, ctr: Vector2, r: float, col: 
 			var tip := ctr + Vector2(cos(a), sin(a)) * r * 1.55
 			var fp := PackedVector2Array([ctr + Vector2(cos(a - 0.20), sin(a - 0.20)) * r * 0.7,
 				tip, ctr + Vector2(cos(a + 0.20), sin(a + 0.20)) * r * 0.7])
-			COMIC.poly(ci, fp, Color("#2fa58a"), 2.0)
-			COMIC.disc(ci, ctr + Vector2(cos(a), sin(a)) * r * 1.30, r * 0.11, Color("#3a5fd8"), 1.5)
+			_add_poly(out, fp, Color("#2fa58a"), 2.0)
+			_add_disc(out, ctr + Vector2(cos(a), sin(a)) * r * 1.30, r * 0.11, Color("#3a5fd8"), 1.5)
 	# 翅膀：左右兩片
 	if bool(look.get("wings", false)):
-		var flap := sin(t * 6.0) * 0.12
+		var flap := sin(t * WING_RATE) * 0.12
 		for sx in [-1.0, 1.0]:
 			var w := PackedVector2Array([ctr + Vector2(sx * r * 0.55, -r * 0.15),
 				ctr + Vector2(sx * r * 1.45, -r * (0.55 + flap)),
 				ctr + Vector2(sx * r * 1.30, r * 0.05), ctr + Vector2(sx * r * 0.60, r * 0.35)])
-			COMIC.poly(ci, w, dark, 2.5)
+			_add_poly(out, w, dark, 2.5)
 	# 耳朵
 	match String(look.get("ears", "")):
 		"round":
 			for sx in [-1.0, 1.0]:
-				COMIC.disc(ci, ctr + Vector2(sx * r * 0.68, -r * 0.72), r * 0.32, col, 2.5)
-				ci.draw_circle(ctr + Vector2(sx * r * 0.68, -r * 0.72), r * 0.15, Color("#ffb4c8"))
+				_add_disc(out, ctr + Vector2(sx * r * 0.68, -r * 0.72), r * 0.32, col, 2.5)
+				_add_dot(out, ctr + Vector2(sx * r * 0.68, -r * 0.72), r * 0.15, Color("#ffb4c8"))
 		"long":
 			for sx in [-1.0, 1.0]:
 				var e := PackedVector2Array([ctr + Vector2(sx * r * 0.42, -r * 0.55),
 					ctr + Vector2(sx * r * 0.62, -r * 1.65), ctr + Vector2(sx * r * 0.18, -r * 1.55),
 					ctr + Vector2(sx * r * 0.08, -r * 0.62)])
-				COMIC.poly(ci, e, col, 2.5)
-				ci.draw_line(ctr + Vector2(sx * r * 0.30, -r * 0.75), ctr + Vector2(sx * r * 0.40, -r * 1.40),
+				_add_poly(out, e, col, 2.5)
+				_add_line(out, ctr + Vector2(sx * r * 0.30, -r * 0.75), ctr + Vector2(sx * r * 0.40, -r * 1.40),
 					Color("#ffb4c8"), maxf(2.0, r * 0.10))
 		"pointy":
 			for sx in [-1.0, 1.0]:
 				var e2 := PackedVector2Array([ctr + Vector2(sx * r * 0.25, -r * 0.70),
 					ctr + Vector2(sx * r * 0.85, -r * 1.35), ctr + Vector2(sx * r * 0.82, -r * 0.40)])
-				COMIC.poly(ci, e2, dark, 2.5)
+				_add_poly(out, e2, dark, 2.5)
 		"tuft":
 			for sx in [-1.0, 1.0]:
 				var e3 := PackedVector2Array([ctr + Vector2(sx * r * 0.30, -r * 0.80),
 					ctr + Vector2(sx * r * 0.80, -r * 1.30), ctr + Vector2(sx * r * 0.85, -r * 0.55)])
-				COMIC.poly(ci, e3, dark, 2.5)
+				_add_poly(out, e3, dark, 2.5)
 	# 冠羽：頭頂三片羽毛
 	if look.has("crest"):
 		var cc: Color = look["crest"]
@@ -135,25 +199,87 @@ static func back(ci: CanvasItem, look: Dictionary, ctr: Vector2, r: float, col: 
 			var a := -PI * 0.5 + (float(i) - 1.0) * 0.32
 			var cp := PackedVector2Array([ctr + Vector2(cos(a - 0.14), sin(a - 0.14)) * r * 0.75,
 				ctr + Vector2(cos(a), sin(a)) * r * 1.45, ctr + Vector2(cos(a + 0.14), sin(a + 0.14)) * r * 0.75])
-			COMIC.poly(ci, cp, cc, 2.0)
+			_add_poly(out, cp, cc, 2.0)
 	# 鰭：背鰭＋左右胸鰭
 	if bool(look.get("fins", false)):
-		COMIC.poly(ci, PackedVector2Array([ctr + Vector2(-r * 0.35, -r * 0.80),
+		_add_poly(out, PackedVector2Array([ctr + Vector2(-r * 0.35, -r * 0.80),
 			ctr + Vector2(r * 0.10, -r * 1.45), ctr + Vector2(r * 0.40, -r * 0.78)]), dark, 2.5)
 		for sx in [-1.0, 1.0]:
-			COMIC.poly(ci, PackedVector2Array([ctr + Vector2(sx * r * 0.80, r * 0.05),
+			_add_poly(out, PackedVector2Array([ctr + Vector2(sx * r * 0.80, r * 0.05),
 				ctr + Vector2(sx * r * 1.35, r * 0.45), ctr + Vector2(sx * r * 0.72, r * 0.50)]), dark, 2.0)
 	# 鉗：螃蟹／鼴鼠，左右兩隻大鉗
 	if bool(look.get("claws", false)):
 		for sx in [-1.0, 1.0]:
 			var cc2 := ctr + Vector2(sx * r * 1.10, -r * 0.35)
-			COMIC.disc(ci, cc2, r * 0.36, dark, 2.5)
-			ci.draw_line(cc2, cc2 + Vector2(sx * r * 0.30, -r * 0.30), INK, maxf(2.0, r * 0.10))
+			_add_disc(out, cc2, r * 0.36, dark, 2.5)
+			_add_line(out, cc2, cc2 + Vector2(sx * r * 0.30, -r * 0.30), INK, maxf(2.0, r * 0.10))
 	# 捲尾：猴子
 	if String(look.get("tail", "")) == "curl":
 		var tc := ctr + Vector2(r * 1.05, r * 0.55)
-		ci.draw_arc(tc, r * 0.38, -PI * 0.2, PI * 1.5, 14, INK, maxf(4.0, r * 0.22))
-		ci.draw_arc(tc, r * 0.38, -PI * 0.2, PI * 1.5, 14, dark, maxf(2.0, r * 0.12))
+		_add_arc(out, tc, r * 0.38, -PI * 0.2, PI * 1.5, 14, INK, maxf(4.0, r * 0.22))
+		_add_arc(out, tc, r * 0.38, -PI * 0.2, PI * 1.5, 14, dark, maxf(2.0, r * 0.12))
+	return out
+
+
+# ---------- 影子輪廓 ----------
+static func disc_loop(c: Vector2, r: float, n: int = 32) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for i in n:
+		pts.append(c + Vector2.from_angle(TAU * float(i) / float(n)) * r)
+	return pts
+
+
+# 本體輪廓 body ＋ look 的後方特徵，合併成外輪廓（含墨線寬度）。
+# 合併過才能用半透明一次填滿，特徵跟本體重疊的地方不會疊出深色塊
+static func outline(body: PackedVector2Array, look: Dictionary, ctr: Vector2, r: float, t: float = 0.0) -> Array:
+	var out: Array = [body]
+	for it in back_items(look, ctr, r, Color.WHITE, t):
+		match String(it["k"]):
+			"poly":
+				for q in Geometry2D.offset_polygon(it["pts"], float(it["w"]) * 0.5):
+					out = _merge_in(out, q)
+			"disc":
+				out = _merge_in(out, disc_loop(it["c"], float(it["r"]) + float(it["w"]), 20))
+			"arc":
+				var line := PackedVector2Array()
+				for i in int(it["n"]) + 1:
+					line.append(it["c"] + Vector2.from_angle(lerpf(it["a0"], it["a1"], float(i) / float(it["n"]))) * float(it["r"]))
+				for q in Geometry2D.offset_polyline(line, float(it["w"]) * 0.5):
+					if not Geometry2D.is_polygon_clockwise(q):
+						out = _merge_in(out, q)
+	return out
+
+
+static func _merge_in(list: Array, q: PackedVector2Array) -> Array:
+	var cur := q
+	var rest: Array = []
+	for o in list:
+		var outer: Array = []
+		for m in Geometry2D.merge_polygons(cur, o):
+			if not Geometry2D.is_polygon_clockwise(m):   # 順時針＝洞，影子不留洞
+				outer.append(m)
+		if outer.size() == 1:
+			cur = outer[0]
+		else:
+			rest.append(o)
+	rest.append(cur)
+	return rest
+
+
+# 拍翅與群體飄動的速度（rad/s；DRIFT 是每秒幾趟）
+const WING_RATE := 3.0
+const FLOCK_WING_RATE := 4.0
+const FLOCK_SWAY_RATE := 1.5
+const FLOCK_DRIFT := 0.18
+
+
+# 拍翅只取 9 段，輪廓才能快取
+static func flap_step(look: Dictionary, t: float) -> int:
+	return roundi(sin(t * WING_RATE) * 4.0) if bool(look.get("wings", false)) else 0
+
+
+static func flap_time(step: int) -> float:
+	return asin(clampf(float(step) / 4.0, -1.0, 1.0)) / WING_RATE
 
 
 # ---------- 本體上面 ----------
@@ -281,8 +407,8 @@ static func flock(ci: CanvasItem, look: Dictionary, a: Vector2, b: Vector2, regi
 	var dir := (b - a).normalized()
 	var nrm := Vector2(-dir.y, dir.x)
 	for k in n:
-		var ph := fmod(t * 0.35 + float(k) / float(n), 1.0)
-		var q := a.lerp(b, ph) + nrm * sin(t * 3.0 + float(k)) * size * 0.25
+		var ph := fmod(t * FLOCK_DRIFT + float(k) / float(n), 1.0)
+		var q := a.lerp(b, ph) + nrm * sin(t * FLOCK_SWAY_RATE + float(k)) * size * 0.25
 		if region == "sea":
 			var body := PackedVector2Array([q + dir * size, q + nrm * size * 0.45, q - dir * size * 0.6,
 				q - nrm * size * 0.45])
@@ -291,7 +417,7 @@ static func flock(ci: CanvasItem, look: Dictionary, a: Vector2, b: Vector2, regi
 				q - dir * size * 1.1 - nrm * size * 0.5]), Color("#c9d6e6"), 2.0)
 			ci.draw_circle(q + dir * size * 0.45, size * 0.12, INK)
 		else:
-			var flap := sin(t * 8.0 + float(k) * 1.7) * size * 0.25
+			var flap := sin(t * FLOCK_WING_RATE + float(k) * 1.7) * size * 0.25
 			var w0 := q - dir * size * 0.5 + nrm * size * 0.9 + nrm * flap
 			var w1 := q - dir * size * 0.5 - nrm * size * 0.9 - nrm * flap
 			ci.draw_polyline(PackedVector2Array([w0, q + dir * size * 0.4, w1]), INK, maxf(4.0, size * 0.42))

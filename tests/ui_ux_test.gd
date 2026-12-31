@@ -193,6 +193,7 @@ func _shelf_no_overlap() -> bool:
 				game.hand.clear()
 				for k in nh:
 					game.hand.append(hand0[k % hand0.size()].duplicate(true))
+				game._sync_hand_walk()   # 換了手牌，站的位置要先重排
 				var solid: Array = [game._hand_panel(), game.BTN_MAIN, game.INFO_BOX, game.SCORE_BOX]
 				for k in nh:
 					solid.append(game._hand_rect(k))

@@ -15,9 +15,9 @@ func _ready() -> void:
 	await get_tree().process_frame
 	game.start_run("nail")
 	await get_tree().process_frame
-	# v6.5：出口＝左上圓角的最低點（球在這裡沿左側內壁垂直落下）
-	var ex := G.RAIL_LEFT_X
-	var ey := G.CORNER_Y
+	# 出口＝離手點
+	var ex := G.MOUTH.x
+	var ey := G.MOUTH.y
 	print("EXIT_POINT x=%.1f y=%.1f col=%.1f row=%.1f (COLS=%d ROWS=%d)" % [
 		ex, ey, (ex - G.FX0) / G.CELL, (ey - G.FY0) / G.CELL, G.COLS, G.ROWS])
 	# 洞口周圍 2x2 動物還能不能擺

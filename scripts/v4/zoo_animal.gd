@@ -22,8 +22,8 @@ var base_k := 1.0
 var speed := 34.0
 var rest_lo := 0.7
 var rest_hi := 1.8
-var hop_freq := 0.0          # > 0：走路時用跳的（鳥、螃蟹、青蛙…）
-var hop_amp := 0.0
+var hop_amp := 0.0           # > 0：走路時用跳的（鳥、螃蟹、青蛙…）
+var walked := 0.0            # 走過的距離：步伐照距離算，快慢才跟得上腳步
 var flock := false
 
 var state := "idle"
@@ -62,7 +62,6 @@ func setup(animal_id: String, data: Dictionary, at: Vector2, k: float, area: Rec
 	speed = float(tempo.get("speed", 34.0))
 	rest_lo = float(tempo.get("rest_lo", 0.7))
 	rest_hi = float(tempo.get("rest_hi", 1.8))
-	hop_freq = float(tempo.get("hop_freq", 0.0))
 	hop_amp = float(tempo.get("hop_amp", 0.0))
 	flock = bool(tempo.get("flock", false))
 	_squash = ZART.squash_of(d)
@@ -70,15 +69,13 @@ func setup(animal_id: String, data: Dictionary, at: Vector2, k: float, area: Rec
 	_size = _foot * _squash
 	foot_y0 = at.y + _size.y * 0.5 * k
 	territory = Rect2(at, Vector2.ZERO).grow(maxf(_size.x, _size.y) * 0.55)
-	breathe_hz = 2.0 if rest_hi > 2.0 else 2.6
-	if hop_freq > 0.0:
-		breathe_hz = 3.4
+	breathe_hz = float(tempo.get("breathe", ZART.BREATHE_NORMAL))
 	rng.seed = seed_value
 	t = rng.randf() * 3.0
 	timer = rng.randf_range(rest_lo, rest_hi)
 	_seed_offset = rng.randf() * TAU
 	roam_speed = speed
-	home_speed = clampf(speed * 1.15, 26.0, 64.0)
+	home_speed = clampf(speed * 1.5, 20.0, 45.0)
 	queue_redraw()
 
 
@@ -175,7 +172,8 @@ func is_homing() -> bool:
 	return state == "home"
 
 
-func _process(delta: float) -> void:
+func _process(raw_delta: float) -> void:
+	var delta := ZART.ui_delta(raw_delta)
 	t += delta
 	breathe = sin(t * breathe_hz + _seed_offset)
 	# 抓起時整個人在手上抖；放下後角度慢慢回正
@@ -207,7 +205,8 @@ func _process(delta: float) -> void:
 			var hf := signf(hto.x)
 			if hf != 0.0:
 				face = hf
-			bob = absf(sin(t * maxf(hop_freq, 10.0))) * maxf(hop_amp, 3.0)
+			walked += hstep
+			bob = _step_bob()
 			if park_bounds.size.x > 0.0:
 				var pad := _size * 0.5 * base_k
 				position = Vector2(
@@ -230,15 +229,20 @@ func _process(delta: float) -> void:
 		else:
 			var step := minf(dist, speed * delta)
 			position += to / dist * step
+			walked += step
 			var nx := signf(to.x)
 			if nx != 0.0 and nx != face:
 				face = nx
-	if state == "walk" and hop_freq > 0.0:
-		bob = absf(sin(t * hop_freq)) * hop_amp
+	if state == "walk":
+		bob = _step_bob()
 	else:
 		bob = maxf(0.0, bob - delta * 90.0)
 	_apply()
 	queue_redraw()
+
+
+func _step_bob() -> float:
+	return ZART.step_curve(walked, hop_amp > 0.0) * maxf(hop_amp, ZART.WALK_BOB)
 
 
 func _apply() -> void:
@@ -289,14 +293,16 @@ func _clamp_in(p: Vector2) -> Vector2:
 		clampf(p.y, bounds.position.y + pad.y, bounds.end.y - pad.y))
 
 
+# 影子由容器（zoo_ui 的 SortBox）先替全部動物畫完，才不會蓋到別隻身上。
+# 影子留在地面（不跟 bob 往上），抓在手上時位移加大，看得出「離地了」
+func paint_shadow(ci: CanvasItem) -> void:
+	var off := Vector2(4, 5) * (2.2 if grabbed else 1.0)
+	ci.draw_set_transform_matrix(transform.translated(off) * Transform2D(0.0, _squash, 0.0, Vector2.ZERO))
+	ZART.draw_shadow(ci, d, t)
+	ci.draw_set_transform_matrix(Transform2D.IDENTITY)
+
+
 func _draw() -> void:
-	# 抓在手上／正在跑回家時，腳下一圈影子才看得出「離地了」
-	if grabbed or state == "home":
-		var lift := 8.0 if grabbed else 3.0
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2(1.0, 0.34))
-		draw_circle(Vector2(0, _size.y * 0.5 * base_k / 0.34 + lift), _size.x * 0.42 * base_k,
-			Color(0.05, 0.04, 0.10, 0.22 if grabbed else 0.14))
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	draw_set_transform(Vector2(0, -bob - (6.0 if grabbed else 0.0)), 0.0, _squash)
 	ZART.draw_portrait(self, d, t)
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)

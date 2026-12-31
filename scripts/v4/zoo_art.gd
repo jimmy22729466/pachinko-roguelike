@@ -55,12 +55,29 @@ static func zoo_hit_r(d: Dictionary) -> float:
 	return maxf(s.x, s.y) * 0.5 + 2.0
 
 
+# ── 節奏總表：要調快慢只改這裡（純顯示，不影響規則與種子）──
+const PACE_SPEED := 0.5         # 走路速度倍率
+const PACE_REST := 1.6          # 走走停停的停頓倍率
+const BREATHE_JUMPY := 1.7      # 呼吸 rad/s：會跳的／一般／大隻慢郎中
+const BREATHE_NORMAL := 1.3
+const BREATHE_BIG := 1.0
+const HOP_AIR := 0.55           # 站著小跳一下的滯空秒數，每大一格再多 HOP_AIR_AREA
+const HOP_AIR_AREA := 0.04
+const HOP_GAP_LO := 0.9         # 兩下小跳之間站著不動的秒數（每隻固定，照 id 分散）
+const HOP_GAP_HI := 2.2
+const HOP_CROUCH := 0.12        # 起跳前／落地後壓扁的秒數
+const WALK_STRIDE := 14.0       # 走路每 14 px 踏一步：步伐跟著走過的距離，不會滑行也不會原地踏步
+const HOP_STRIDE := 18.0        # 用跳的動物每 18 px 跳一下
+const WALK_BOB := 2.0           # 走路時身體上下頂的高度
+
+
 # 展示節奏：從 part_db 既有欄位推導（hold＝會抓／丟的動物、w×h＝體型、flock＝群居）
 # v6.9：從 zoo_ui 搬到這裡，讓園區與「擺放中的候選動物」共用同一套個性來源。
 static func tempo_of(id: String, d: Dictionary) -> Dictionary:
 	var eff := String(d.get("eff", ""))
 	var look: Dictionary = d.get("look", {})
-	var area := int(d.get("w", 1)) * int(d.get("h", 1))
+	# 體型用設計格算：DB.def 的 w／h 已經乘過 GS，直接相乘會變 4 倍，跳得又急又高
+	var area := maxi(1, int(d.get("w", 1)) * int(d.get("h", 1)) / (G.GS * G.GS))
 	var speed := 40.0
 	var lo := 0.8
 	var hi := 1.8
@@ -70,9 +87,9 @@ static func tempo_of(id: String, d: Dictionary) -> Dictionary:
 		lo = 0.30 + h * 0.5
 		hi = 0.75 + h * 1.1
 	elif area <= 1:
-		speed = 54.0
-		lo = 0.45
-		hi = 1.1
+		speed = 30.0
+		lo = 0.9
+		hi = 2.2
 	else:
 		speed = clampf(56.0 / float(area) * 1.6, 14.0, 52.0)
 		lo = 0.6 + float(area) * 0.28
@@ -80,14 +97,94 @@ static func tempo_of(id: String, d: Dictionary) -> Dictionary:
 	var jumpy := String(d.get("region", "")) == "sky" or eff == "hop" or id in ["crab", "kangaroo", "rabbit", "frog"]
 	var flock := eff == "flock" or int(look.get("flock", 0)) > 0
 	return {
-		"speed": speed, "rest_lo": lo, "rest_hi": hi,
-		"hop_freq": (8.5 + float(area) * 0.6) if jumpy else 0.0,
+		"speed": speed * PACE_SPEED, "rest_lo": lo * PACE_REST, "rest_hi": hi * PACE_REST,
+		"breathe": BREATHE_JUMPY if jumpy else (BREATHE_BIG if area >= 3 else BREATHE_NORMAL),
+		"hop_air": HOP_AIR + float(area) * HOP_AIR_AREA,
+		"hop_gap": lerpf(HOP_GAP_LO, HOP_GAP_HI, float(absi(hash(id)) % 101) / 100.0),
 		"hop_amp": (5.0 + float(area) * 1.5) if jumpy else 0.0,
 		"flock": flock,
 	}
 
 
-# 畫一隻動物（中心在原點）。dim＝被選取時的其他動物壓暗由呼叫端的 modulate 負責，這裡不動顏色。
+# 站著的小跳：跳一下、站一會兒再跳。回傳 x＝離地 0..1、y＝壓扁 0..1（起跳前與落地時）
+static func hop_curve(t: float, tp: Dictionary) -> Vector2:
+	if float(tp["hop_amp"]) <= 0.0:
+		return Vector2.ZERO
+	var air := float(tp["hop_air"])
+	var cycle := air + float(tp["hop_gap"])
+	var u := fposmod(t, cycle)
+	var edge := minf(minf(u, absf(u - air)), cycle - u)
+	return Vector2(sin(PI * u / air) if u < air else 0.0, maxf(0.0, 1.0 - edge / HOP_CROUCH))
+
+
+# 走路的上下頂 0..1：照走過的距離算，走多快步伐就多快
+static func step_curve(dist: float, jumpy: bool) -> float:
+	return absf(sin(PI * dist / (HOP_STRIDE if jumpy else WALK_STRIDE)))
+
+
+# 介面動畫用的 delta：扣掉慢動作與測試倍速，跟繪圖用的真實時間同一個時鐘
+static func ui_delta(delta: float) -> float:
+	return delta / Engine.time_scale if Engine.time_scale > 0.0 else delta
+
+
+# 肖像的外輪廓（中心在原點，含墨線與後方特徵）：影子與「點數不足」的灰罩共用
+static var _outlines: Dictionary = {}
+
+
+static func outline(d: Dictionary, t: float) -> Array:
+	var look: Dictionary = d.get("look", {})
+	var step := ART.flap_step(look, t)
+	var key := "%s:%d" % [String(d.get("name", "")), step]
+	if _outlines.has(key):
+		return _outlines[key]
+	var tq := ART.flap_time(step)
+	var fr := feature_r(d)
+	var out: Array = []
+	match String(d.get("shape", "circle")):
+		"rect":
+			out = ART.outline(_grow(PG.bar_points(d, Vector2.ZERO, 0), 2.0), look, Vector2.ZERO, fr, tq)
+		"poly":
+			out = ART.outline(_grow(PG.poly_points(d, Vector2.ZERO, 0), 2.0), look, Vector2.ZERO, fr, tq)
+		"arc":
+			out = ART.outline(_grow(PG.arc_points(d, Vector2.ZERO, 0, 14)["loop"], 2.0), look, Vector2.ZERO, fr, tq)
+		"rotor":
+			out = ART.outline(ART.disc_loop(Vector2.ZERO, maxf(10.0, PG.rotor_radius(d)) + 4.0), look,
+				Vector2(0, -maxf(6.0, PG.rotor_height(d)) * 0.1), fr * 0.9, tq)
+		"field", "zone":
+			var f := foot_px(d)
+			out = [COMIC.rrect_loop(Rect2(-f * 0.5, f), 9.0)]
+		_:
+			var r := maxf(8.0, float(d.get("r", 20.0)))
+			out = ART.outline(ART.disc_loop(Vector2.ZERO, r + 4.0), look, Vector2.ZERO, r, tq)
+	_outlines[key] = out
+	return out
+
+
+static func _grow(pts: PackedVector2Array, pad: float) -> PackedVector2Array:
+	var g := Geometry2D.offset_polygon(pts, pad)
+	return g[0] if g.size() > 0 else pts
+
+
+# 用單色畫出整隻的剪影（在目前的繪圖變換裡）
+static func draw_silhouette(ci: CanvasItem, d: Dictionary, t: float, col: Color) -> void:
+	var sk := ART.sprite_kind(d)
+	if sk != "":
+		ART.sprite(ci, sk, "idle", ART.sprite_width(sk, foot_px(d).x), col.a, Vector2.ONE, col)
+		return
+	for q in outline(d, t):
+		ci.draw_colored_polygon(q, col)
+
+
+# 影子：跟本體同一個輪廓。由呼叫端用「跟本體相同、只多一段位移」的變換先畫，
+# 有很多隻時要先畫完全部影子再畫本體，影子才不會蓋到別隻身上。
+# 半透明的場地牌與洞口台不畫（會從牌面透出來）
+static func draw_shadow(ci: CanvasItem, d: Dictionary, t: float) -> void:
+	if ART.sprite_kind(d) == "" and String(d.get("shape", "")) in ["field", "zone"]:
+		return
+	draw_silhouette(ci, d, t, SHADOW)
+
+
+# 畫一隻動物本體（中心在原點，不含影子，影子見 draw_shadow）。dim＝被選取時的其他動物壓暗由呼叫端的 modulate 負責，這裡不動顏色。
 static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float) -> void:
 	var look: Dictionary = d.get("look", {})
 	var col: Color = d.get("color", Color("#c9cede"))
@@ -96,20 +193,14 @@ static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float) -> void:
 	var f := foot_px(d)
 	var fr := feature_r(d)
 
-	# 貼圖型：影子＋手繪圖（待機圖）
+	# 貼圖型：手繪圖（待機圖）
 	if sk != "":
-		var w := ART.sprite_width(sk, f.x)
-		ci.draw_circle(Vector2(w * 0.06, f.y * 0.42), w * 0.30, SHADOW)
-		ART.sprite(ci, sk, "idle", w)
+		ART.sprite(ci, sk, "idle", ART.sprite_width(sk, f.x))
 		return
 
 	match shape:
 		"rect":
 			var pts := PG.bar_points(d, Vector2.ZERO, 0)
-			var off := PackedVector2Array()
-			for p in pts:
-				off.append((p as Vector2) + Vector2(4, 4))
-			ci.draw_colored_polygon(off, SHADOW)
 			ART.back(ci, look, Vector2.ZERO, fr, col, t)
 			COMIC.poly(ci, pts, col, 4.0)
 			ci.draw_circle(Vector2(-fr * 0.42, -fr * 0.46), fr * 0.16, COMIC.CREAM)
@@ -117,10 +208,6 @@ static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float) -> void:
 			ART.front(ci, look, Vector2.ZERO, fr, col)
 		"poly":
 			var pp := PG.poly_points(d, Vector2.ZERO, 0)
-			var off2 := PackedVector2Array()
-			for p in pp:
-				off2.append((p as Vector2) + Vector2(4, 4))
-			ci.draw_colored_polygon(off2, SHADOW)
 			ART.back(ci, look, Vector2.ZERO, fr, col, t)
 			COMIC.poly(ci, pp, col, 4.0)
 			ART.front(ci, look, Vector2.ZERO, fr, col)
@@ -146,7 +233,6 @@ static func draw_portrait(ci: CanvasItem, d: Dictionary, t: float) -> void:
 			ART.front(ci, look, Vector2(0, -f.y * 0.10), fr, col)
 		_:
 			var r := maxf(8.0, float(d.get("r", 20.0)))
-			ci.draw_circle(Vector2(4, 5), r + 4.0, SHADOW)
 			ART.back(ci, look, Vector2.ZERO, r, col, t)
 			COMIC.disc(ci, Vector2.ZERO, r, col, 4.0)
 			ci.draw_circle(Vector2(-r * 0.42, -r * 0.46), r * 0.18, COMIC.CREAM)
@@ -181,7 +267,6 @@ static func _plate(ci: CanvasItem, f: Vector2, fill: Color, edge: Color) -> void
 static func _rotor(ci: CanvasItem, d: Dictionary, col: Color, look: Dictionary, fr: float, t: float) -> void:
 	var rr := maxf(10.0, PG.rotor_radius(d))
 	var hh := maxf(6.0, PG.rotor_height(d))
-	ci.draw_circle(Vector2(4, 5), rr + 3.0, SHADOW)
 	COMIC.disc(ci, Vector2.ZERO, rr, col.lightened(0.10), 4.0)
 	# 轉盤輻條（慢慢轉，讓觀眾看得出這是一顆會轉的零件）
 	for k in 6:

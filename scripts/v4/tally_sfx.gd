@@ -1,61 +1,11 @@
 extends RefCounted
 
 # v7.2 結算音效：全部程序合成（不新增任何音檔，Web 匯出也不會變肥）
-#   - 每拍「叮」用同一段鐘聲，靠 pitch_scale 爬音（＝音調隨拍數升高）
 #   - 落地「咚」、倍率「鏘」、總分爆開「噹——」各有自己的音色
-#   - 節奏排程 build_schedule() 依 hit_log 產生 {delay, pitch, play_sfx}
+#   - 沒進站扣分「咻嗚」往下滑；折扣倍率是悶的「噗」；總分蓋章是重低音；突破線有長一點的號角
+#   - 什麼時候播由節奏表 tally_plan.gd 決定
 
 const RATE := 22050            # 取樣率（mono、16-bit；檔案小、Web 也吃得動）
-
-const T0 := 0.35               # 初始間隔（秒）：第一、二隻動物要看得清楚
-const DECAY := 0.78            # 每拍加速係數：0.78 才有明顯「前慢後快」
-const T_MIN := 0.06            # 單拍最短間隔：再短就會跟音效糊在一起
-const MAX_TOTAL := 2.40        # 單顆球純回放總時間上限
-const MAX_SEMITONES := 18      # 音調爬升上限（半音）
-
-
-# ============================ 排程 ============================
-## 傳入 hit_log 陣列（每筆可有 kind: normal / special / mult / pocket），回傳每一拍的 {delay, pitch, play_sfx}
-static func build_schedule(hit_log: Array) -> Array:
-	var n := hit_log.size()
-	if n == 0:
-		return []
-
-	var raw_delays: Array[float] = []
-	var total := 0.0
-	for i in range(n):
-		var d := maxf(T_MIN, T0 * pow(DECAY, i))
-		# 依事件類型加入停頓
-		var kind: String = String(hit_log[i].get("kind", "normal"))
-		if kind == "mult":
-			d += 0.35                   # 洞口倍率：停 0.35 秒，讓數字放大爆開再飛進總分
-		elif kind == "special":
-			d += 0.03
-		elif kind == "pocket":
-			d += 0.25                   # 落地基礎分：連擊播完先停 0.25 秒，小計閃一下
-		raw_delays.append(d)
-		total += d
-
-	# 超過總上限時等比例壓縮
-	var scale := 1.0
-	if total > MAX_TOTAL:
-		scale = MAX_TOTAL / total
-
-	var schedule: Array = []
-	for i in range(n):
-		var final_delay := raw_delays[i] * scale
-		var pitch := pow(2.0, minf(float(i), float(MAX_SEMITONES)) / 12.0)
-		# 若壓縮後單拍過短，偶數拍才發聲避免爆音（但第一拍與乘法拍必響）
-		var kind: String = String(hit_log[i].get("kind", "normal"))
-		var must_sfx := (i == 0 or kind == "mult" or kind == "pocket")
-		var play_sfx := must_sfx or final_delay >= 0.03 or (i % 2 == 0)
-		schedule.append({
-			"delay": final_delay,
-			"pitch": pitch,
-			"play_sfx": play_sfx,
-		})
-	return schedule
-
 
 # ============================ 合成 ============================
 static func _wav(samples: PackedFloat32Array) -> AudioStreamWAV:
@@ -70,24 +20,6 @@ static func _wav(samples: PackedFloat32Array) -> AudioStreamWAV:
 	w.stereo = false
 	w.data = data
 	return w
-
-
-# 鐘聲：基音＋兩個泛音，指數衰減；4ms 淡入避免爆音
-static func _bell(freq: float, dur: float, decay: float, amp := 0.8) -> PackedFloat32Array:
-	var n := int(dur * RATE)
-	var out := PackedFloat32Array()
-	out.resize(n)
-	var atk := maxi(1, int(0.004 * RATE))
-	for i in n:
-		var t := float(i) / float(RATE)
-		var env := pow(2.718281828, -decay * t)
-		if i < atk:
-			env *= float(i) / float(atk)
-		var s := sin(TAU * freq * t)
-		s += 0.34 * sin(TAU * freq * 2.01 * t) * pow(2.718281828, -decay * 1.7 * t)
-		s += 0.16 * sin(TAU * freq * 3.02 * t) * pow(2.718281828, -decay * 2.4 * t)
-		out[i] = s * env * amp * 0.52
-	return out
 
 
 # 低頻「咚」：正弦下滑＋一點沙沙
@@ -106,24 +38,6 @@ static func _thud(freq: float, dur: float) -> PackedFloat32Array:
 		if t < 0.03:
 			s += 0.25 * sin(ph * 7.3 + 1.7) * (1.0 - t / 0.03)
 		out[i] = s * 0.60
-	return out
-
-
-# 倍率「鏘」：兩個高音一起亮，帶一點金屬泛音
-static func _chime(freq_a: float, freq_b: float, dur: float) -> PackedFloat32Array:
-	var n := int(dur * RATE)
-	var out := PackedFloat32Array()
-	out.resize(n)
-	var atk := maxi(1, int(0.004 * RATE))
-	for i in n:
-		var t := float(i) / float(RATE)
-		var env := pow(2.718281828, -7.5 * t)
-		if i < atk:
-			env *= float(i) / float(atk)
-		var s := sin(TAU * freq_a * t) * 0.55
-		s += sin(TAU * freq_b * t) * 0.45
-		s += 0.22 * sin(TAU * (freq_a * 2.7) * t) * pow(2.718281828, -18.0 * t)
-		out[i] = s * env * 0.46
 	return out
 
 
@@ -153,20 +67,20 @@ static func _thick(dur: float) -> PackedFloat32Array:
 
 
 # 總分爆開：大三和弦往上掃，尾音長
-static func _fanfare(dur: float) -> PackedFloat32Array:
+static func _fanfare(dur: float, notes := [523.25, 659.25, 783.99, 1046.5], step := 0.045,
+		decay := 4.2) -> PackedFloat32Array:
 	var n := int(dur * RATE)
 	var out := PackedFloat32Array()
 	out.resize(n)
-	var notes := [523.25, 659.25, 783.99, 1046.5]
 	var atk := maxi(1, int(0.005 * RATE))
 	for i in n:
 		var t := float(i) / float(RATE)
-		var env := pow(2.718281828, -4.2 * t)
+		var env := pow(2.718281828, -decay * t)
 		if i < atk:
 			env *= float(i) / float(atk)
 		var s := 0.0
 		for k in notes.size():
-			var t0 := 0.045 * float(k)          # 四顆音依序進來（琶音）
+			var t0 := step * float(k)          # 各音依序進來（琶音）
 			if t < t0:
 				continue
 			var tt := t - t0
@@ -175,8 +89,50 @@ static func _fanfare(dur: float) -> PackedFloat32Array:
 	return out
 
 
-static func beat_stream() -> AudioStreamWAV:
-	return _wav(_bell(1046.5, 0.24, 20.0, 0.85))
+# 往下滑的一聲：沒進站扣分、折扣倍率
+static func _slide(freq_a: float, freq_b: float, dur: float, decay: float) -> PackedFloat32Array:
+	var n := int(dur * RATE)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var ph := 0.0
+	for i in n:
+		var t := float(i) / float(RATE)
+		ph += TAU * lerpf(freq_a, freq_b, sqrt(t / dur)) / RATE
+		var env := exp(-decay * t) * minf(1.0, float(i) / 90.0) * minf(1.0, float(n - i) / 200.0)
+		out[i] = (sin(ph) + 0.30 * sin(ph * 2.0) + 0.18 * sin(ph * 3.0)) * env * 0.42
+	return out
+
+
+# 撞擊：低頻往下掉＋很短的雜音，尾巴比落地長
+static func _slam(dur: float) -> PackedFloat32Array:
+	var n := int(dur * RATE)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var ph := 0.0
+	for i in n:
+		var t := float(i) / float(RATE)
+		ph += TAU * (55.0 + 110.0 * exp(-14.0 * t)) / RATE
+		var s := sin(ph) * exp(-5.0 * t) + 0.35 * sin(ph * 2.0) * exp(-9.0 * t)
+		if t < 0.05:
+			s += 0.4 * sin(ph * 11.7 + 40.0 * sin(ph * 5.3)) * (1.0 - t / 0.05)
+		out[i] = clampf(s * minf(1.0, float(i) / 40.0), -1.0, 1.0) * 0.80
+	return out
+
+
+static func loss_stream() -> AudioStreamWAV:
+	return _wav(_slide(520.0, 130.0, 0.42, 3.5))
+
+
+static func cut_stream() -> AudioStreamWAV:
+	return _wav(_slide(260.0, 120.0, 0.24, 9.0))
+
+
+static func slam_stream() -> AudioStreamWAV:
+	return _wav(_slam(0.55))
+
+
+static func win_stream() -> AudioStreamWAV:
+	return _wav(_fanfare(1.0, [523.25, 659.25, 783.99, 1046.5, 1318.5], 0.075, 2.2))
 
 
 static func land_stream() -> AudioStreamWAV:
@@ -194,7 +150,7 @@ static func big_stream() -> AudioStreamWAV:
 # ============================ 離線試聽 ============================
 # 把同一組排程合成成一條 WAV（試聽用；音色與遊戲內完全相同，只是直接算好時間軸）
 static func render_preview(path: String, events: Array) -> void:
-	# events: [{t: 秒, tone: "beat"/"land"/"mult"/"big", pitch: float}]
+	# events: [{t: 秒, tone: "land"/"mult"/"cut"/"slam"/"big", pitch: float}]
 	var total_t := 0.0
 	for e in events:
 		total_t = maxf(total_t, float(e.get("t", 0.0)))
@@ -204,18 +160,19 @@ static func render_preview(path: String, events: Array) -> void:
 	for e in events:
 		var start := int(float(e.get("t", 0.0)) * RATE)
 		var pitch := float(e.get("pitch", 1.0))
-		var tone := String(e.get("tone", "beat"))
+		var tone := String(e["tone"])
 		var seg: PackedFloat32Array
 		match tone:
 			"land":
 				seg = _thud(240.0, 0.26)
 			"mult":
 				seg = _thick(0.55 / pitch)
+			"cut":
+				seg = _slide(260.0, 120.0, 0.24, 9.0)
+			"slam":
+				seg = _slam(0.55)
 			"big":
 				seg = _fanfare(0.62)
-			_:
-				# 遊戲內是 pitch_scale 直接重取樣：頻率 ×p、長度與包絡 ÷p，這裡照同一條規則合成
-				seg = _bell(1046.5 * pitch, 0.24 / pitch, 20.0 * pitch, 0.85)
 		for i in seg.size():
 			var j := start + i
 			if j >= 0 and j < n:

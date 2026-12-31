@@ -1384,7 +1384,7 @@ func _test_roar_leave_now() -> void:
 		game.target = 1.0e12   # 這一投不能剛好過關
 		game.ball_index = 0
 		game.balls_max = 5
-		while game.state != "build" and guard < 600:
+		while game.state != "build" and guard < 1200:
 			await get_tree().process_frame
 			guard += 1
 		await _frames(2)
@@ -1475,7 +1475,7 @@ func _roll_back(b: RigidBody2D) -> void:
 
 func _until_build() -> void:
 	var guard := 0
-	while game.state != "build" and guard < 600:
+	while game.state != "build" and guard < 1200:
 		await get_tree().process_frame
 		guard += 1
 

@@ -82,10 +82,12 @@ HUD 下方 `HUD_COIN = Rect2(26, 100, 122, 30)` SHALL 常駐顯示黃色膠囊�
 ### Requirement: 終點站倍率列
 盤面底部 `LAND_Y = 1086`、高 38 SHALL 畫 10 格終點站，每格寫出該格倍率（例如「×0.5」「×1」「×2」），
 底色依倍率分級：≥ 2 桃紅、≥ 1.5 黃、≥ 1 銀、低於 1 灰紫。
+槽牌從 `SLOT_TOP = LAND_Y - 10` 畫起，數字寫在 `SLOT_NUM_Y = LAND_Y + 3`：MUST 完整露在前緣橫木板與已進槽的小豬上方。
+終點站夥伴只蓋住半格時，那格的倍率置中在露出來的部分，太窄就縮字。
 
 #### Scenario: 終點站夥伴蓋住格子
 - **WHEN** 有終點站夥伴放在某幾格上
-- **THEN** 那幾格改畫該夥伴的站體，寫牠的倍率（或「複製」「連鎖」）與「+pts」
+- **THEN** 那幾格改畫該夥伴的站體，同一行寫牠的倍率（或「複製」「連鎖」）與「+pts」
 
 #### Scenario: 被封條封住
 - **WHEN** 某格被園方封條封住且沒有終點站夥伴蓋住
@@ -128,7 +130,7 @@ HUD 下方 `HUD_COIN = Rect2(26, 100, 122, 30)` SHALL 常駐顯示黃色膠囊�
 
 #### Scenario: 待命
 - **WHEN** `state` 不是 `aim` 也不是 `flying`
-- **THEN** 在 `(RAIL_CH_X, LAUNCH_Y)` = `(675, 1046)` 畫目前這隻小豬
+- **THEN** 在 `(RAIL_CH_X, LAUNCH_Y)` = `(657, 1046)` 畫目前這隻小豬
 
 #### Scenario: 蓄力中
 - **WHEN** `state == "aim"`
@@ -142,7 +144,7 @@ HUD 下方 `HUD_COIN = Rect2(26, 100, 122, 30)` SHALL 常駐顯示黃色膠囊�
 ### Requirement: 底部狀態列
 擺盤可見時系統 SHALL 在 `y = 1236` 一列畫三塊：
 左 `INFO_BOX`「牌庫 N　棄牌 M」與「機台 K 隻・派遣點 a/b」（派遣點為 0 時轉桃紅）；
-中 `BTN_MAIN` 主按鈕；右 `SCORE_BOX` 分數。下方 `y = 1312` 一行規則提示「每關 N 隻小豬　分數過突破線就解放園區　同關機台保留」，
+中 `BTN_MAIN` 主按鈕；右 `SCORE_BOX` 上一投分數（`settle` 時收起）。下方 `y = 1312` 一行規則提示「每關 N 隻小豬　分數過突破線就解放園區　同關機台保留」，
 其中 N 為 `balls_max`。主按鈕可按時 SHALL 有 hover 回饋（見 `ui-visual-style`）。
 
 #### Scenario: 主按鈕文字與可按狀態
@@ -153,7 +155,7 @@ HUD 下方 `HUD_COIN = Rect2(26, 100, 122, 30)` SHALL 常駐顯示黃色膠囊�
 #### Scenario: 分數盒
 - **WHEN** 狀態不是 `settle`
 - **THEN** 標題「上一投分數」，數字為 `ball_scores` 最後一筆（沒有則 0）
-- **AND** `settle` 時標題「這投分數」，數字為 `_live_shot()`，規則提示讓位給算式條
+- **AND** `settle` 時分數盒與規則提示都不畫，讓位給算式條的碰撞總分，同一個分數不出現兩次
 
 #### Scenario: 宵禁
 - **WHEN** 魔王關有「宵禁」，`balls_max = 3`

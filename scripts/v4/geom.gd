@@ -48,13 +48,26 @@ const RAIL_FLAT_Y := FRAME_IN_T + BALL_R                  # 132：平頂區球�
 const CORNER_TR_X := RAIL_CH_X - RAIL_R_PATH              # 604：右上圓角圓心 x（＝平頂右端）
 const CORNER_TL_X := FRAME_IN_L + BALL_R + RAIL_R_PATH    # 151：左上圓角圓心 x（＝平頂左端）
 const CORNER_Y := RAIL_FLAT_Y + RAIL_R_PATH               # 203：兩個圓角的圓心 y（＝發射道頂端）
+const WALL_LEFT := FX0 + 2.0                              # 57：左牆碰撞面（board._build_frame）；球心在 x = 57 + 球半徑時碰到
+const SIDE_WALL_BOUNCE := 0.70  # 左右牆彈性（正面撞牆後剩幾成速度）：0.40 → v4.82 0.60 → v4.84 0.70
 const RAIL_LEFT_X := FRAME_IN_L + BALL_R                  # 80：左側內壁的球心 x
-# 力道 → 離手初速（狀態 A 的 vy = -v）。校準依據（g=2267、發射道高 LAUNCH_Y−CORNER_Y=843、r=71）：
-#   剛好爬到右上圓角入口：sqrt(2·g·843) ≈ 1,955
-#   貼過整段平頂不掉出 r：sqrt(2·g·843 + 2·g·r + v_flat²)，v_flat ≈ 1,810（Δy=0.5·g·(L/v)² < r）
-# 所以 0% 只在右上圓角就失速、58% 在平頂中段落進中央、100% 貼過平頂順著左上圓角掉進最左欄。
-const LAUNCH_V_MIN := 1955.0    # 0%：剛好爬到圓角入口（理論值），這是物理下限，不跟著 +20% 抬（抬了就再也打不到右半邊）
-const LAUNCH_V_MAX := 3312.0    # 100%：平頂貼更緊（Δy≈32 < r=71），左上圓角落進最左欄（v6.7 前是 2760）
+# 力道 → 發射道初速（只決定爬升的速度感）；g=2267、從 LAUNCH_Y 爬到圓角圓心高度剛好要 sqrt(2·g·843) ≈ 1955
+const LAUNCH_V_MIN := 1955.0    # 0%
+const LAUNCH_V_MAX := 3312.0    # 100%
+# --- 出口（拋物線飛出）：發射道頂端沿一小段曲線往左上彎，到 MOUTH 離手，之後是單純的自由落體 ---
+# 離手速度不沿用發射道的速度（滿力在道頂還有約 2670，一定會貼平屋頂），而是由「弧頂多高、掉到 AIM_Y 時在哪個 x」反推，
+# 所以力道 → 落點是線性的：每一格力道間隔一樣寬，滿力才碰得到左緣。
+const MOUTH := Vector2(630.0, 196.0)   # 離手點（球心）；已經越過發射道內牆，不會被牆頂勾到
+const BEND_Y := 262.0                  # 從這個高度開始往左彎
+const BRAKE_LEN := 230.0               # 出口前這段路程把爬升速度平順降到離手速度（避免在洞口突然停一下）
+const LANE_WALL_TOP := 229.0           # 發射道內牆碰撞頂端；比盤面右牆頂高 10，球停在兩道牆頂上會往盤面滑
+const AIM_Y := 390.0                   # 落點基準高度（天空區中段）
+const AIM_X_WEAK := 555.0              # 最輕的有效力道，掉到 AIM_Y 時的 x
+const AIM_X_FULL := 77.0               # 滿力的 x；反推沒算阻尼與 120 Hz 的步進誤差，實際落在 86（左牆的球心界 82）
+const RISE_WEAK := 40.0                # 離手後還會升多高（最輕／滿力）；MOUTH.y − RISE 要在 RAIL_FLAT_Y 之下
+const RISE_FULL := 58.0
+const BALL_DAMP := 0.02                # 小豬的線性阻尼（ball_mgr.spawn 與預測共用）
+const POWER_MIN := 0.06                # 低於這個力道就滑回拉把，不算一顆球
 const LAUNCH_Y := 1046.0
 
 # 拉把：拉到底 120 px，力道在最小與最大之間線性對應（太輕會上不去，球會滾回拉把）
@@ -79,11 +92,24 @@ const REGION_SKY_END := 7
 const REGION_SEA_START := 14
 
 
-# 力道（0～1）→ 離手初速。v6.5 用 2.4 次方曲線：低段力道幾乎只是「爬不上屋頂就滑回拉把」，
-# 60% 剛好畫出高弧線落進盤面中段，滿力（10 格）才貼過平頂、順著左上圓角落進最左欄。
+# 力道（0～1）→ 發射道初速（2.4 次方曲線）
 static func launch_speed(power: float) -> float:
 	var p := clampf(power, 0.0, 1.0)
 	return lerpf(LAUNCH_V_MIN, LAUNCH_V_MAX, pow(p, 2.4))
+
+
+# launch_speed 的反函數：軌道只記初速，出口要用力道
+static func launch_power(v0: float) -> float:
+	return pow(clampf((v0 - LAUNCH_V_MIN) / (LAUNCH_V_MAX - LAUNCH_V_MIN), 0.0, 1.0), 1.0 / 2.4)
+
+
+# 力道 → 在 MOUTH 離手的速度。grav＝球實際感受到的重力（px/s²）
+static func release_velocity(power: float, grav: float) -> Vector2:
+	var k := clampf((power - POWER_MIN) / (1.0 - POWER_MIN), 0.0, 1.0)
+	var rise := lerpf(RISE_WEAK, RISE_FULL, k)
+	var fall := AIM_Y - (MOUTH.y - rise)
+	var t := sqrt(2.0 * rise / grav) + sqrt(2.0 * fall / grav)
+	return Vector2((lerpf(AIM_X_WEAK, AIM_X_FULL, k) - MOUTH.x) / t, -sqrt(2.0 * grav * rise))
 
 
 static func cell_rect(cx: int, cy: int, w: int, h: int) -> Rect2:	return Rect2(FX0 + float(cx) * CELL, FY0 + float(cy) * CELL,
